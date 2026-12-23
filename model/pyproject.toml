@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "h264-model"
+version = "1.0.0"
+description = "Bit-exact reference model of an H.264 encoder core for FPGAs"
+authors = [{ name = "Mark Gajevskis" }]
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.scripts]
+h264-model = "h264_model.cli:main"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "RUF"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

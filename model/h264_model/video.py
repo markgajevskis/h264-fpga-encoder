@@ -1,0 +1,174 @@
+# Copyright 2026 Mark Gajevskis
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host interface for regular video sequences and planar 8-bit 4:2:0 files.
+
+Use encode_sequence for a periodic IDR schedule. For changes to the rate or
+gaps in the source, edit the list from picture_requests and call encode_pictures.
+"""
+
+from collections.abc import Iterable, Iterator, Sized
+from fractions import Fraction
+from numbers import Integral
+from pathlib import Path
+
+import numpy as np
+
+from .intra_decision import Planes
+from .rate_control import RateSettings
+from .sequence import PictureRequest, SequenceResult, check_size, encode_pictures
+
+Frequency = int | float | Fraction
+
+
+def _period(idr_period: int) -> int:
+    if not isinstance(idr_period, Integral) or idr_period < 0:
+        raise ValueError("idr_period must be a nonnegative integer (0 for the first picture only)")
+    return int(idr_period)
+
+
+def _limits(qp_min: int, qp_max: int) -> None:
+    if not all(isinstance(q, Integral) for q in (qp_min, qp_max)) or not 0 <= qp_min <= qp_max <= 51:
+        raise ValueError("qp_min and qp_max must be integers from 0 to 51 with qp_min <= qp_max")
+
+
+def _positive(value: Frequency, name: str) -> Fraction:
+    try:
+        number = Fraction(str(value))
+    except (ValueError, ZeroDivisionError):
+        raise ValueError(f"{name} must be a positive number") from None
+    if number <= 0:
+        raise ValueError(f"{name} must be a positive number")
+    return number
+
+
+def rate_settings(
+    bitrate: int,
+    fps: Frequency = 30,
+    idr_period: int = 10,
+    clock_hz: Frequency = 100_000_000,
+    qp_min: int = 20,
+    qp_max: int = 44,
+) -> RateSettings:
+    """Convert bit/s to bytes per picture after rounding to whole clock cycles.
+
+    Bitrate and clock frequency must be whole numbers. Half a clock cycle
+    rounds to the even number of cycles. The host assigns four P budgets to
+    each IDR and five mean intervals to the buffer. Set idr_period to zero
+    for an unending sequence with a steady P target equal to the mean.
+    With idr_period zero, encode_sequence and the command line pass the
+    number of pictures instead.
+    """
+    idr_period = _period(idr_period)
+    _limits(qp_min, qp_max)
+    qp_min, qp_max = int(qp_min), int(qp_max)
+    clock = _positive(clock_hz, "clock_hz")
+    if clock.denominator != 1:
+        raise ValueError("clock_hz must be a whole number of Hz")
+    bits = _positive(bitrate, "bitrate")
+    if bits.denominator != 1:
+        raise ValueError("bitrate must be a whole number of bit/s")
+    cycles = round(clock / _positive(fps, "fps"))
+    if not cycles:
+        raise ValueError("rounded cycles per picture must be at least one")
+    mean = int(bits) * cycles // (8 * int(clock))
+    p = mean * idr_period // (idr_period + 3) if idr_period else mean
+    return RateSettings(mean, p, 4 * p, 5 * mean, qp_min, qp_max)
+
+
+def picture_requests(
+    count: int, qp: int = 30, idr_period: int = 10, rate: RateSettings | None = None
+) -> list[PictureRequest]:
+    """Schedule an initial IDR and wrap both four-bit counters at 16."""
+    idr_period = _period(idr_period)
+    if not isinstance(count, Integral) or count < 1:
+        raise ValueError("count must be a positive integer")
+    count = int(count)
+    if not isinstance(qp, Integral) or not 0 <= qp <= 63:
+        raise ValueError("qp must be an integer from 0 to 63")
+    qp = int(qp)
+    if rate is not None and not isinstance(rate, RateSettings):
+        raise ValueError("rate must be RateSettings or None")
+    period = idr_period or count
+    return [
+        PictureRequest(i % period != 0, i % period % 16, i // period % 16, qp, rate) for i in range(count)
+    ]
+
+
+def encode_sequence(
+    frames: Iterable[Planes],
+    qp: int = 30,
+    idr_period: int = 10,
+    bitrate: int | None = None,
+    fps: Frequency = 30,
+    clock_hz: Frequency = 100_000_000,
+    qp_min: int = 20,
+    qp_max: int = 44,
+) -> SequenceResult:
+    """Encode Y, Cb, Cr frames at constant QP or a target bitrate in bit/s.
+
+    Each plane is a 2-D uint8 array. Luma dimensions are multiples of 16.
+    With idr_period zero the clip has one initial IDR, so rate_settings
+    uses the number of pictures as the period, as on the command line.
+    Pass zero directly to rate_settings for an unending sequence.
+    """
+    if not isinstance(frames, Iterable):
+        raise ValueError("frames must be an iterable of Y, Cb, Cr pictures")
+    if not isinstance(frames, Sized):
+        frames = list(frames)
+    requests = video_requests(len(frames), qp, idr_period, bitrate, fps, clock_hz, qp_min, qp_max)
+    return encode_pictures(frames, requests)
+
+
+def video_requests(
+    count: int,
+    qp: int,
+    idr_period: int,
+    bitrate: int | None,
+    fps: Frequency,
+    clock_hz: Frequency,
+    qp_min: int,
+    qp_max: int,
+) -> list[PictureRequest]:
+    """Apply the same video settings to the command line and Python inputs."""
+    if not isinstance(qp, Integral) or not 10 <= qp <= 51:
+        raise ValueError("qp must be an integer from 10 to 51")
+    _period(idr_period)
+    _limits(qp_min, qp_max)
+    rate = None
+    if bitrate is not None:
+        rate = rate_settings(bitrate, fps, idr_period or count, clock_hz, qp_min, qp_max)
+    return picture_requests(count, qp, idr_period, rate)
+
+
+class RawVideo:
+    """Read a whole file or a specified prefix, one picture at a time."""
+
+    def __init__(self, path: Path, width: int, height: int, frames: int | None) -> None:
+        check_size(width, height)
+        width, height = int(width), int(height)
+        self.path, self.width, self.height = path, width, height
+        self.frame_size = width * height * 3 // 2
+        size = path.stat().st_size
+        self.count = size // self.frame_size if frames is None else frames
+        if frames is None and size % self.frame_size:
+            raise ValueError(f"{path} must contain whole {width}x{height} 4:2:0 pictures")
+        if self.count < 1 or self.count * self.frame_size > size:
+            raise ValueError(
+                f"{path} needs {max(1, self.count)} complete pictures of {self.frame_size} bytes"
+            )
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __iter__(self) -> Iterator[Planes]:
+        h, w = self.height, self.width
+        n = h * w
+        with self.path.open("rb") as stream:
+            for _ in range(self.count):
+                data = np.frombuffer(stream.read(self.frame_size), dtype=np.uint8)
+                yield (
+                    data[:n].reshape(h, w),
+                    data[n : n + n // 4].reshape(h // 2, w // 2),
+                    data[n + n // 4 :].reshape(h // 2, w // 2),
+                )

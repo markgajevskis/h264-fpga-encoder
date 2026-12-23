@@ -1,0 +1,9 @@
+# Results of the simulation, of Vivado and of Python
+/sim/build/
+out_*/
+*.jou
+*.log
+.Xil/
+__pycache__/
+*.egg-info/
+/model/build/
