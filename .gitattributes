@@ -1,0 +1,4 @@
+# Every file has the same bytes on every system.
+* -text
+# A list of source files, not Fortran.
+filelist.f linguist-detectable=false
