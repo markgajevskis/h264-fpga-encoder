@@ -1,8 +1,11 @@
 // Copyright 2026 Mark Gajevskis
 // SPDX-License-Identifier: Apache-2.0
 
-// Supply source macroblocks in raster order and pair each P-picture block with an inter candidate.
-// At frame_start sample the picture type and base QP, cancel all leases and discard unfinished work.
+// Supply source macroblocks in raster order and search every P-picture block.
+// The row plan masks top neighbours at slice starts. A refreshed block keeps its search
+// result for the next predictor and gives the engine no inter candidate.
+// Hold both row counts throughout the picture. At frame_start sample the picture type
+// and base QP, free all granted slots and discard unfinished work.
 // An I picture needs only a source block. For a P picture, start searching as soon as the source
 // and reference are ready. The core supplies the predictor using the preceding search result
 // for the left neighbour. The final pass waits for the predictor slot selected by index parity.
@@ -11,6 +14,7 @@
 // Completion publishes the vector, luma SAD and predictor for a grant from the next clock.
 // Hold src_req with matching coordinates and index until src_valid. A grant advances the raster
 // position and gives the core the source slot and, in a P picture, the predictor slot.
+// The lookahead flags follow the last grant of a row by one clock, so leave a clock before the next grant.
 // Release each slot explicitly after its last use. The next search can run during these reads.
 // Pulse p_decided once per candidate after its grant and before the next grant, on a separate clock.
 // A decision does not release a slot.
@@ -51,6 +55,11 @@ module ref_mb_source_stream #(
     // Picture controls and the QP presented with a source grant.
     input  wire                   frame_start,
     input  wire                   frame_is_p,
+    input  wire [9:0]             frame_slice_rows,
+    input  wire [9:0]             frame_refresh_rows,
+    output slice_rows_pkg::row_flags_t src_flags,
+    output wire                   cycle_start,
+    output wire [4:0]             recovery_count,
     input  wire [5:0]             base_qp,
     // Supply the QP for the current search. Its weight and validity reach the search one clock later.
     input  wire [5:0]             lambda_qp,
@@ -81,8 +90,7 @@ module ref_mb_source_stream #(
     output wire                   src_pred_slot,
     input  wire [7:0]             pred_rd_addr,
     output logic [31:0]           pred_rd_data,
-    // High at every grant in a P picture. The candidate has its vector in quarter samples and its
-    // unweighted luma SAD.
+    // High at P-picture grants outside the refresh band. The SAD excludes the vector cost.
     output wire                   src_candidate,
     output logic signed [15:0]    src_mv_l0_x_qpel,
     output logic signed [15:0]    src_mv_l0_y_qpel,
@@ -142,6 +150,12 @@ module ref_mb_source_stream #(
     logic [MB_Y_W-1:0] cur_mb_y_q;
     wire cur_par = cur_idx_q[0];
 
+    slice_rows #(.H_MBS(H_MBS)) u_rows (
+        .clk, .rst, .frame_start, .frame_is_p, .frame_slice_rows, .frame_refresh_rows,
+        .mb_y(cur_mb_y_q), .advance(current_src_valid && cur_mb_x_q == MB_X_W'(W_MBS - 1)),
+        .flags(src_flags), .cycle_start, .recovery_count
+    );
+
     // The result of a search and its predictor become ready together, for each slot.
     logic [1:0] decision_ready_q;
     logic signed [15:0] decision_mv_x_q [2];
@@ -184,7 +198,7 @@ module ref_mb_source_stream #(
     // ---- Grant data ----
     // Present the selected slot and its candidate until the grant advances the index.
     assign src_pred_slot = cur_par;
-    assign src_candidate = frame_is_p_q && decision_ready_q[cur_par];
+    assign src_candidate = frame_is_p_q && decision_ready_q[cur_par] && !src_flags.refresh;
     assign src_requested_qp = base_qp_q;
     always_comb begin
         src_mv_l0_x_qpel = 16'sd0;
@@ -200,7 +214,7 @@ module ref_mb_source_stream #(
     // ---- Search launch and cost ----
     // The query follows the current target while the search waits for source data.
     assign mv_query_mb_x = cur_mb_x_q;
-    assign mv_query_has_top = (cur_mb_y_q != '0);
+    assign mv_query_has_top = !src_flags.slice_start;
     // A leased predictor slot delays only the final pass.
     wire search_start = frame_is_p_q && reference_valid &&
         current_bundle_ready && !decision_ready_q[cur_par] &&
@@ -262,6 +276,7 @@ module ref_mb_source_stream #(
     p16_subpel_search #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_subpel (
         .clk(clk), .rst(rst), .frame_start(frame_start),
         .start(search_start && !frame_start && !rst),
+        .limit_mv(src_flags.limit_mv),
         .target_mb_x(cur_mb_x_q), .target_mb_y(cur_mb_y_q),
         .busy(subpel_busy), .done(subpel_done), .fault(subpel_fault),
         .next_bundle_ready(current_next_bundle_ready),
@@ -287,7 +302,7 @@ module ref_mb_source_stream #(
     // ---- Decisions and predictor leases ----
     // One candidate can await a decision. A slot goes from free to filling, published and
     // leased. Only a release, a picture boundary or reset makes a leased slot free.
-    wire cand_accept_c = current_src_valid && frame_is_p_q;
+    wire cand_accept_c = current_src_valid && src_candidate;
     wire decided_c = p_decided && cand_q;
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -313,6 +328,36 @@ module ref_mb_source_stream #(
     end
 
 `ifndef SYNTHESIS
+    // Check the row plan independently of the grant counter and slice countdown.
+    int check_begin, check_end;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            check_begin <= 0;
+            check_end <= 0;
+        end else if (frame_start) begin
+            int first;
+            first = frame_is_p && frame_refresh_rows != 0 && check_end < H_MBS ? check_end : 0;
+            check_begin <= first;
+            check_end <= frame_is_p ? first + int'(frame_refresh_rows) : 0;
+        end else if (current_src_valid || search_start) begin
+            int y, period;
+            slice_rows_pkg::row_flags_t expected;
+            y = int'(cur_mb_y_q);
+            period = frame_slice_rows == 0 ? H_MBS : int'(frame_slice_rows);
+            expected.unfiltered_top = y == check_end && y != 0;
+            expected.unfiltered_next = y + 1 == check_end && y + 1 < H_MBS;
+            expected.slice_start = y % period == 0 || expected.unfiltered_top;
+            expected.slice_end = (y + 1) % period == 0 || expected.unfiltered_next || y + 1 == H_MBS;
+            expected.limit_mv = y + 1 == check_begin;
+            expected.refresh = y >= check_begin && y < check_end;
+            if (current_src_valid && (src_mb_y !== cur_mb_y_q || src_flags !== expected))
+                $fatal(1, "ref_mb_source_stream: row %0d flags %b, expected %b", y, src_flags, expected);
+            if (search_start && (mv_query_has_top !== !expected.slice_start ||
+                                src_flags.limit_mv !== expected.limit_mv))
+                $fatal(1, "ref_mb_source_stream: search flags disagree with row %0d", y);
+        end
+    end
+
     // Check candidate ordering and the slot state at each transfer.
     always_ff @(posedge clk)
         if (!rst && !frame_start) begin

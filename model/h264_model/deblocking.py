@@ -10,6 +10,7 @@ import numpy as np
 from .intra_decision import Planes
 from .motion_vectors import Vector
 from .quantisation import chroma_qp
+from .rows import Row
 
 # Tables 8-16 and 8-17, indexed by the QP of the edge: both offsets are zero.
 # fmt: off
@@ -107,9 +108,11 @@ def _strength(data: FilterData, x: int, y: int, horizontal: bool) -> int:
     return int(abs(a[0] - b[0]) >= 4 or abs(a[1] - b[1]) >= 4)
 
 
-def _edges(planes: Planes, data: FilterData, x: int, y: int, horizontal: bool) -> None:
+def _edges(
+    planes: Planes, data: FilterData, x: int, y: int, horizontal: bool, unfiltered_top: bool = False
+) -> None:
     for edge in range(4):
-        if not edge and not (y if horizontal else x):
+        if not edge and (unfiltered_top or not (y if horizontal else x)):
             continue
         other_x = x - int(not edge and not horizontal)
         other_y = y - int(not edge and horizontal)
@@ -134,10 +137,11 @@ def _edges(planes: Planes, data: FilterData, x: int, y: int, horizontal: bool) -
                         _filter(plane[j, start : start + 8], strength, qp, bool(i))
 
 
-def deblock(planes: Planes, data: FilterData) -> None:
+def deblock(planes: Planes, data: FilterData, rows: list[Row] | None = None) -> None:
     """Filter vertical then horizontal edges of each macroblock in raster order."""
     transposed = planes[0].T, planes[1].T, planes[2].T
     for y, row in enumerate(data.qp):
+        unfiltered = rows is not None and rows[y].unfiltered_top
         for x in range(len(row)):
             _edges(planes, data, x, y, False)
-            _edges(transposed, data, x, y, True)
+            _edges(transposed, data, x, y, True, unfiltered)

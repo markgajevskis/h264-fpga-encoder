@@ -58,9 +58,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--idr-period",
         type=int,
-        default=10,
-        help="IDR spacing (default 10). Use 0 for one IDR and the clip length as the rate control period.",
+        help="IDR spacing, 0 for one IDR (default 10, or 0 with refresh)",
     )
+    parser.add_argument(
+        "--slice-rows", type=int, default=0, help="macroblock rows per slice (0 for no regular splits)"
+    )
+    parser.add_argument(
+        "--refresh-rows",
+        type=int,
+        default=0,
+        help="intra macroblock rows per P picture (default 0)",
+    )
+    parser.add_argument("--drop", action="store_true", help="drop sparse unit levels in inter luma")
     parser.add_argument("--bitrate", type=_number, help="enable rate control in bit/s, e.g. 4M")
     parser.add_argument("--fps", type=_number, default=Fraction(30), help="pictures/s, e.g. 30000/1001")
     parser.add_argument(
@@ -78,7 +87,17 @@ def main(argv: list[str] | None = None) -> int:
         frames = RawVideo(args.input, w, h, args.frames)
         n = len(frames)
         requests = video_requests(
-            n, args.qp, args.idr_period, args.bitrate, args.fps, args.clk, args.qp_min, args.qp_max
+            n,
+            args.qp,
+            args.idr_period,
+            args.bitrate,
+            args.fps,
+            args.clk,
+            args.qp_min,
+            args.qp_max,
+            args.slice_rows,
+            args.refresh_rows,
+            args.drop,
         )
         result = encode_pictures(_progress(frames), requests)
         args.output.parent.mkdir(parents=True, exist_ok=True)

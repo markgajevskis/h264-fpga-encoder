@@ -1,17 +1,18 @@
 // Copyright 2026 Mark Gajevskis
 // SPDX-License-Identifier: Apache-2.0
 
-// slice_header_writer emits the H.264 header for the single IDR or P slice of a picture.
+// slice_header_writer emits the H.264 header for one IDR or P slice.
 // The header selects the first macroblock, slice type and picture parameter set zero.
 // IDR sends frame number zero and an unsigned Exp-Golomb picture ID. P sends the supplied
 // frame number and uses the default reference list. Both signal the signed slice QP delta
-// and enable deblocking with zero offsets. Macroblock bits follow without byte alignment.
+// and use zero deblocking offsets. unfiltered_top selects idc 2 below the refresh band.
+// Macroblock bits follow without byte alignment.
 //
 // Pulse start while idle or on done. The writer samples all inputs on that edge. Take the
 // low wr_n bits of wr_data on every wr_valid clock, most significant of those bits first.
 // There is no ready input. Counting start as clock zero, the first write is at clock 3.
-// Depending on the code lengths, done pulses at clock 14..15 for P or 17..19 for IDR,
-// one clock after the final write.
+// done pulses one clock after the final write. A nonzero macroblock address adds a
+// separate code group before the slice type.
 
 `default_nettype none
 
@@ -22,6 +23,8 @@ module slice_header_writer (
     input  wire        start,
 
     // Picture identifiers and the difference between the slice QP and the PPS initial QP.
+    input  wire [11:0]      first_mb_in_slice,
+    input  wire             unfiltered_top,
     input  wire             frame_is_p,
     input  wire  [3:0]      frame_num,
     input  wire  [3:0]      idr_pic_id,
@@ -36,10 +39,21 @@ module slice_header_writer (
 
     // ---- Header fields ----
     // Keep the accepted picture settings while the fields pass through the bit writer.
+    logic             first_slice_q;
+    logic [4:0]       addr_n_q;
+    logic [12:0]      addr_code_q;
+    logic             unfiltered_q;
     logic             frame_is_p_q;
     logic [3:0]       frame_num_q;
-    logic [3:0]      idr_id_q;
+    logic [3:0]       idr_id_q;
     logic signed [6:0] qpd_q;
+
+    // Register the address code and length before the chunker's variable shift.
+    logic [5:0] addr_n;
+    logic [24:0] addr_code;
+    expgolomb_ue #(.VAL_W(12), .CODE_W(25)) u_address (
+        .value(first_mb_in_slice), .n_bits(addr_n), .code(addr_code)
+    );
 
     // Picture ID 15 has the longest code at nine bits.
     logic [5:0] ue_id_n;
@@ -59,7 +73,8 @@ module slice_header_writer (
         .code  (se_qp_code)
     );
 
-    // The prefixes encode first_mb_in_slice = 0, slice type 7 (I) or 5 (P), PPS zero
+    // For address zero include its one-bit code in the prefix. For other addresses
+    // omit the leading one. The remaining fields are slice type 7 (I) or 5 (P), PPS zero
     // and a four-bit frame number. IDR then has two zero reference marking flags after
     // the ID. P has three zeros for reference count override, list modification and
     // adaptive marking. The suffix 111 enables deblocking with both offsets zero.
@@ -68,8 +83,6 @@ module slice_header_writer (
     wire [10:0] p_prefix_code = {7'b1001101, frame_num_q};
     localparam logic [4:0]  P_PREFIX_N      = 5'd11;
     localparam logic [2:0]  FIXED_MID_CODE  = 3'b000;
-    localparam logic [2:0]  SUFFIX_CODE     = 3'b111;
-    localparam logic [4:0]  SUFFIX_N        = 5'd3;
 
     // Each group goes to the same converter, which marks its last write with ck_done.
     logic        ck_start;
@@ -93,6 +106,7 @@ module slice_header_writer (
     // Skip the picture ID group in P slices.
     typedef enum logic [3:0] {
         S_IDLE,
+        S_KICK_ADDR,   S_WAIT_ADDR,
         S_KICK_PREFIX, S_WAIT_PREFIX,
         S_KICK_IDR_ID, S_WAIT_IDR_ID,
         S_KICK_MID,    S_WAIT_MID,
@@ -104,7 +118,8 @@ module slice_header_writer (
     state_t state, next_state;
 
     always_comb begin
-        ck_start = (state == S_KICK_PREFIX)
+        ck_start = (state == S_KICK_ADDR)
+                || (state == S_KICK_PREFIX)
                 || (state == S_KICK_IDR_ID)
                 || (state == S_KICK_MID)
                 || (state == S_KICK_QPD)
@@ -112,8 +127,12 @@ module slice_header_writer (
         ck_n     = 5'd0;
         ck_code  = 28'd0;
         case (state)
+            S_KICK_ADDR: begin
+                ck_n = addr_n_q;
+                ck_code = 28'(addr_code_q);
+            end
             S_KICK_PREFIX: begin
-                ck_n    = frame_is_p_q ? P_PREFIX_N : IDR_PREFIX_N;
+                ck_n    = (frame_is_p_q ? P_PREFIX_N : IDR_PREFIX_N) - 5'(!first_slice_q);
                 ck_code = frame_is_p_q
                     ? 28'(p_prefix_code) : 28'(IDR_PREFIX_CODE);
             end
@@ -130,8 +149,8 @@ module slice_header_writer (
                 ck_code = 28'(se_qp_code);
             end
             S_KICK_SUFFIX: begin
-                ck_n    = SUFFIX_N;
-                ck_code = 28'(SUFFIX_CODE);
+                ck_n    = unfiltered_q ? 5'd5 : 5'd3;
+                ck_code = unfiltered_q ? 28'b01111 : 28'b111;
             end
             default: ;
         endcase
@@ -140,7 +159,10 @@ module slice_header_writer (
     always_comb begin
         next_state = state;
         case (state)
-            S_IDLE:         next_state = start ? S_KICK_PREFIX : S_IDLE;
+            S_IDLE, S_DONE: next_state = !start ? S_IDLE :
+                (first_mb_in_slice == 0 ? S_KICK_PREFIX : S_KICK_ADDR);
+            S_KICK_ADDR:    next_state = S_WAIT_ADDR;
+            S_WAIT_ADDR:    next_state = ck_done ? S_KICK_PREFIX : S_WAIT_ADDR;
             S_KICK_PREFIX:  next_state = S_WAIT_PREFIX;
             S_WAIT_PREFIX:  next_state = ck_done
                 ? (frame_is_p_q ? S_KICK_MID : S_KICK_IDR_ID)
@@ -153,7 +175,6 @@ module slice_header_writer (
             S_WAIT_QPD:     next_state = ck_done ? S_KICK_SUFFIX : S_WAIT_QPD;
             S_KICK_SUFFIX:  next_state = S_WAIT_SUFFIX;
             S_WAIT_SUFFIX:  next_state = ck_done ? S_DONE : S_WAIT_SUFFIX;
-            S_DONE:         next_state = start ? S_KICK_PREFIX : S_IDLE;
             default:        next_state = S_IDLE;
         endcase
     end
@@ -170,6 +191,10 @@ module slice_header_writer (
             state <= next_state;
             done  <= (next_state == S_DONE);
             if ((state == S_IDLE || state == S_DONE) && start) begin
+                first_slice_q <= first_mb_in_slice == 0;
+                addr_n_q <= addr_n[4:0];
+                addr_code_q <= addr_code[12:0];
+                unfiltered_q <= unfiltered_top;
                 frame_is_p_q <= frame_is_p;
                 frame_num_q <= frame_num;
                 idr_id_q  <= idr_pic_id;

@@ -8,7 +8,8 @@
 //
 // Pulse frame_start before the first macroblock. Present all macroblock fields, picture type and
 // neighbour counts on start while idle or on mb_done. Keep the level bank available until mb_done.
-// A skip before the last macroblock extends the run and pulses mb_done two clocks after start.
+// On the first row of each slice, ignore the top counts. A skip before the last macroblock
+// of the slice extends the run and pulses mb_done two clocks after start.
 // The next coded macroblock sends the run, or a final skip sends the run including itself.
 // Otherwise timing depends on the coded blocks and output stalls. mb_done follows the drain
 // of all writes, including the last partial byte.
@@ -17,8 +18,7 @@
 module mb_entropy_coder #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
-    localparam int MB_X_W  = ($clog2(W_MBS) > 1) ? $clog2(W_MBS) : 1,
-    localparam int MB_Y_W  = ($clog2(H_MBS) > 1) ? $clog2(H_MBS) : 1
+    localparam int MB_X_W  = ($clog2(W_MBS) > 1) ? $clog2(W_MBS) : 1
 ) (
     input  wire clk,
     input  wire rst,
@@ -32,9 +32,9 @@ module mb_entropy_coder #(
     input  wire                 mb_is_p16,
     input  wire signed [15:0]   mvd_l0_x,
     input  wire signed [15:0]   mvd_l0_y,
-    input  wire                 frame_last,
+    input  wire                 slice_last,
     input  wire [MB_X_W-1:0]    mb_x,
-    input  wire [MB_Y_W-1:0]    mb_y,
+    input  wire                 slice_first_row,
     // Prediction modes, CBP and counts in bit stream order. Each count occupies five bits.
     input  wire [1:0]           i16_mode,
     input  wire [1:0]           chroma_mode,
@@ -98,14 +98,14 @@ module mb_entropy_coder #(
     state_t state, next_state;
 
     logic [MB_X_W-1:0] mb_x_q;
-    logic [MB_Y_W-1:0] mb_y_q;
+    logic              has_top_q;
     logic              frame_is_p_q;
     logic              mb_is_skip_q;
     logic              mb_is_p16_q;
     // The supported differences span +/-134 horizontally and +/-38 vertically.
     logic signed [8:0] mvd_l0_x_q;
     logic signed [6:0] mvd_l0_y_q;
-    logic              frame_last_q;
+    logic              slice_last_q;
     logic [RUN_W-1:0]  skip_run_q;
     logic [RUN_W-1:0]  run_value_q;
     logic [1:0]        i16_mode_q;
@@ -269,7 +269,7 @@ module mb_entropy_coder #(
 
             if (b == 5'd0) begin
                 a_avail = (mb_x_q != '0);
-                b_avail = (mb_y_q != '0);
+                b_avail = has_top_q;
                 n_a = left_luma_col[0];
                 n_b = top_luma_row3[0];
             end else if (b >= 5'd1 && b <= 5'd16) begin
@@ -287,7 +287,7 @@ module mb_entropy_coder #(
                     b_avail = 1'b1;
                     n_b = luma_tc(bi_l - 2'd1, bj_l);
                 end else begin
-                    b_avail = (mb_y_q != '0);
+                    b_avail = has_top_q;
                     n_b = top_luma_row3[bj_l];
                 end
             end else if (b >= 5'd19 && b <= 5'd26) begin
@@ -306,7 +306,7 @@ module mb_entropy_coder #(
                     b_avail = 1'b1;
                     n_b = chroma_tc(comp_c, 1'b0, bj_c);
                 end else begin
-                    b_avail = (mb_y_q != '0);
+                    b_avail = has_top_q;
                     n_b = comp_c ? top_cr_row1[bj_c] : top_cb_row1[bj_c];
                 end
             end else begin
@@ -504,7 +504,7 @@ module mb_entropy_coder #(
     // Only a non-final skip can complete without starting the serialiser.
     logic route_skip_only;
     always_comb begin
-        route_skip_only = frame_is_p_q && mb_is_skip_q && !frame_last_q;
+        route_skip_only = frame_is_p_q && mb_is_skip_q && !slice_last_q;
         ser_start = (state == S_ROUTE) && !route_skip_only;
         gen_start = (state == S_GEN_START) && gen_start_ready;
         merge_flush = (state == S_FLUSH);
@@ -551,13 +551,13 @@ module mb_entropy_coder #(
         if (rst) begin
             state <= S_IDLE;
             mb_x_q <= '0;
-            mb_y_q <= '0;
+            has_top_q <= 1'b0;
             frame_is_p_q <= 1'b0;
             mb_is_skip_q <= 1'b0;
             mb_is_p16_q <= 1'b0;
             mvd_l0_x_q <= 9'sd0;
             mvd_l0_y_q <= 7'sd0;
-            frame_last_q <= 1'b0;
+            slice_last_q <= 1'b0;
             skip_run_q <= '0;
             run_value_q <= '0;
             i16_mode_q <= 2'd0;
@@ -614,7 +614,7 @@ module mb_entropy_coder #(
 
             if ((state == S_IDLE || state == S_DONE) && start) begin
                 mb_x_q <= mb_x;
-                mb_y_q <= mb_y;
+                has_top_q <= !slice_first_row;
                 frame_is_p_q <= frame_is_p;
                 mb_is_skip_q <= mb_is_skip;
                 mb_is_p16_q <= mb_is_p16;
@@ -632,7 +632,7 @@ module mb_entropy_coder #(
                                    (mvd_l0_y < -16'sd38) || (mvd_l0_y > 16'sd38))) !== 1'b0)
                     $fatal(1, "mb_entropy_coder: vector difference unknown or outside x +/-134, y +/-38");
 `endif
-                frame_last_q <= frame_last;
+                slice_last_q <= slice_last;
                 run_value_q <= mb_is_skip
                     ? skip_run_q + RUN_W'(1) : skip_run_q;
                 i16_mode_q <= i16_mode;
@@ -653,15 +653,15 @@ module mb_entropy_coder #(
                 header_bits_q <= 16'd0;
                 texture_bits_q <= 16'd0;
                 for (int i = 0; i < 4; i++) begin
-                    top_luma_row3[i] <= (mb_y == '0 || mb_is_skip)
+                    top_luma_row3[i] <= (slice_first_row || mb_is_skip)
                         ? 5'd0 : top_tc_snapshot[i*5 +: 5];
                     if (mb_is_skip)
                         left_luma_col[i] <= 5'd0;
                 end
                 for (int i = 0; i < 2; i++) begin
-                    top_cb_row1[i] <= (mb_y == '0 || mb_is_skip)
+                    top_cb_row1[i] <= (slice_first_row || mb_is_skip)
                         ? 5'd0 : top_tc_snapshot[(4+i)*5 +: 5];
-                    top_cr_row1[i] <= (mb_y == '0 || mb_is_skip)
+                    top_cr_row1[i] <= (slice_first_row || mb_is_skip)
                         ? 5'd0 : top_tc_snapshot[(6+i)*5 +: 5];
                     if (mb_is_skip) begin
                         left_cb_col[i] <= 5'd0;
@@ -669,7 +669,7 @@ module mb_entropy_coder #(
                     end
                 end
                 if (frame_is_p) begin
-                    if (mb_is_skip && !frame_last)
+                    if (mb_is_skip && !slice_last)
                         skip_run_q <= skip_run_q + RUN_W'(1);
                     else
                         skip_run_q <= '0;

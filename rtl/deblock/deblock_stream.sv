@@ -8,6 +8,7 @@
 // through work_release. Capture can pause between rows without losing the reservation.
 //
 // Pulse recon_mb_done after the last transfer, with the coordinates and filter parameters.
+// Each slot keeps the upper boundary flag with the picture coordinates.
 // A completed slot joins the work queue on that edge. The oldest slot remains selected until
 // released. All enabled memory reads return data one clock later.
 
@@ -41,6 +42,7 @@ module deblock_stream #(
     input  wire [MB_Y_W-1:0]       recon_mb_y,
     input  wire [5:0]              recon_effective_qpy,
     input  wire                    recon_inter,
+    input  wire                    recon_unfiltered_top,
     input  wire signed [15:0]      recon_mv_l0_x,
     input  wire signed [15:0]      recon_mv_l0_y,
     input  wire [15:0]             recon_luma_nz_4x4,
@@ -52,6 +54,7 @@ module deblock_stream #(
     output logic [MB_Y_W-1:0]      work_mb_y,
     output logic [5:0]             work_effective_qpy,
     output logic                   work_inter,
+    output logic                   work_unfiltered_top,
     output logic signed [15:0]     work_mv_l0_x,
     output logic signed [15:0]     work_mv_l0_y,
     output logic [15:0]            work_luma_nz_4x4,
@@ -115,6 +118,7 @@ module deblock_stream #(
     logic [MB_Y_W-1:0]   slot_mb_y_q [0:1];
     logic [5:0]          slot_effective_qpy_q [0:1];
     logic                slot_inter_q [0:1];
+    logic                slot_unfiltered_top_q [0:1];
     logic signed [15:0] slot_mv_l0_x_q [0:1];
     logic signed [15:0] slot_mv_l0_y_q [0:1];
     logic [15:0]         slot_luma_nz_q [0:1];
@@ -214,6 +218,7 @@ module deblock_stream #(
     assign work_mb_x = slot_mb_x_q[queue_slot0_q];
     assign work_mb_y = slot_mb_y_q[queue_slot0_q];
     assign work_effective_qpy = slot_effective_qpy_q[queue_slot0_q];
+    assign work_unfiltered_top = slot_unfiltered_top_q[queue_slot0_q];
     assign work_inter = slot_inter_q[queue_slot0_q];
     assign work_mv_l0_x = slot_mv_l0_x_q[queue_slot0_q];
     assign work_mv_l0_y = slot_mv_l0_y_q[queue_slot0_q];
@@ -325,6 +330,7 @@ module deblock_stream #(
                     slot_mb_x_q[cap_slot_q] <= recon_mb_x;
                     slot_mb_y_q[cap_slot_q] <= recon_mb_y;
                     slot_effective_qpy_q[cap_slot_q] <= recon_effective_qpy;
+                    slot_unfiltered_top_q[cap_slot_q] <= recon_unfiltered_top;
                     slot_inter_q[cap_slot_q] <= recon_inter;
                     slot_mv_l0_x_q[cap_slot_q] <=
                         recon_mv_l0_x;

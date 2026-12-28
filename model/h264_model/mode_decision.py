@@ -30,19 +30,22 @@ def intra(pos: Position, qp: int) -> Decision:
 class InterDecision:
     """Keep distinct search and coding predictors throughout a P picture."""
 
-    def __init__(self, reference: Planes, grid: list[list[Vector | None]]) -> None:
+    def __init__(self, reference: Planes, grid: list[list[Vector | None]], drop: bool = False) -> None:
         self.reference = reference
         self.luma = Reference(reference[0])
         self.grid = grid
+        self.drop = drop
         self.searched = ZERO
 
     def decide(self, pos: Position, qp: int) -> Decision:
         """Prefer inter on a tie. Skip requires the inferred vector and no residual."""
-        predictors_at_mb = predictors(self.grid, pos.x, pos.y, self.searched)
+        predictors_at_mb = predictors(self.grid, pos.x, pos.y, self.searched, pos.row.slice_start)
         x, y = pos.x * 16, pos.y * 16
         weight = WEIGHT[qp]
-        mv, sad = search(self.luma, x, y, pos.block(0), predictors_at_mb.search, weight)
+        mv, sad = search(self.luma, x, y, pos.block(0), predictors_at_mb.search, weight, pos.row.limit_mv)
         self.searched = mv
+        if pos.row.refresh:
+            return intra(pos, qp)
         choice = choose(pos)
         # Empirical bit charges cover the intra header and the 16 mode selections.
         cost4 = choice.sad4 + 88 * weight
@@ -50,6 +53,7 @@ class InterDecision:
         inter_cost = sad + weight * mvd_bits(mv, predictors_at_mb.coded)
         if min(cost4, cost16) < inter_cost:
             return Decision(encode_intra(pos, choice, cost4 < cost16, qp))
-        mb = encode_inter(pos, qp, mv, self.luma.block(x, y, mv), self.reference[1], self.reference[2])
+        pred = self.luma.block(x, y, mv)
+        mb = encode_inter(pos, qp, mv, pred, self.reference[1], self.reference[2], self.drop)
         skip = mv == predictors_at_mb.skip and not (mb.luma_pattern or mb.chroma_pattern)
         return Decision(mb, predictors_at_mb.coded, skip)

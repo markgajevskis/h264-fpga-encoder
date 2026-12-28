@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // h264_enc_720p encodes progressive 8-bit 4:2:0 video as H.264 Constrained Baseline.
-// Version 1.0.0
+// Version 1.1.0
 //
-// enc_system buffers input strips, codes one slice per picture and writes filtered pictures
+// Each request sets slice spacing, refresh rows and whether to drop sparse inter luma levels.
+//
+// enc_system buffers input strips, codes whole rows in each slice and writes filtered pictures
 // alternately to two reference banks. This wrapper checks the bank layout and registers qp.
 // Use an even width of 4..126 and a height of 3..543 macroblocks, at most 4096 in total.
 //
@@ -35,6 +37,9 @@ module h264_enc_720p #(
     input  wire               frame_start,
     output wire               frame_ready,
     input  wire               frame_is_p,           // 0 IDR, 1 P
+    input  wire [9:0]         frame_slice_rows,     // Macroblock rows per slice, zero for no regular cuts.
+    input  wire [9:0]         frame_refresh_rows,   // Intra rows per P picture, zero to stop the cycle.
+    input  wire               frame_drop,           // Drop sparse unit levels in inter luma.
     input  wire [3:0]         frame_num,
     input  wire [3:0]         idr_pic_id,
     input  wire [5:0]         qp,
@@ -137,6 +142,7 @@ module h264_enc_720p #(
         .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
         .frame_num(frame_num), .idr_pic_id(idr_pic_id),
         .base_qp(qp_q),
+        .frame_slice_rows(frame_slice_rows), .frame_refresh_rows(frame_refresh_rows), .frame_drop(frame_drop),
         .frame_gap(frame_gap), .set_cbr(set_cbr), .set_mean(set_mean),
         .set_p_target(set_p_target), .set_idr_target(set_idr_target), .set_buf(set_buf),
         .set_qp_min(set_qp_min), .set_qp_max(set_qp_max),

@@ -4,6 +4,7 @@
 // Schedule H.264 deblocking of reconstructed intra, P16x16 and skip macroblocks in raster order.
 // Filter vertical edges in batches of eight rows, then horizontal edges in groups of four
 // columns. Edge zero crosses a macroblock boundary and is omitted at the picture border.
+// Below a refresh band, issue the upper boundary as usual with strength zero.
 // The p side lies to the left or above. The filtered q side feeds the next edge as its p side.
 // Send completed left and upper strips, then the interior. Save the right and bottom strips
 // until the next macroblock and row respectively, or send them at the picture borders.
@@ -39,6 +40,7 @@ module deblock_filter_ctrl #(
     input  wire [MB_Y_W-1:0]       work_mb_y,
     input  wire [5:0]              work_effective_qpy,
     input  wire                    work_inter,
+    input  wire                    work_unfiltered_top,
     input  wire signed [15:0]      work_mv_l0_x,
     input  wire signed [15:0]      work_mv_l0_y,
     input  wire [15:0]             work_luma_nz_4x4,
@@ -327,6 +329,7 @@ module deblock_filter_ctrl #(
     logic [MB_X_W-1:0] mb_x_q;
     logic [MB_Y_W-1:0] mb_y_q;
     logic [5:0] qpy_q, above_qp_q, left_qp_q;
+    logic unfiltered_top_q;
     logic mb_inter_q, above_inter_q, left_inter_q;
     logic signed [15:0] mb_mv_x_q, mb_mv_y_q;
     logic signed [15:0] above_mv_x_q, above_mv_y_q;
@@ -645,6 +648,8 @@ module deblock_filter_ctrl #(
             pipe_direction_h_c ? above_nz_bottom_q : left_nz_right_q,
             boundary_mv_diff_q
         );
+        if (unfiltered_top_q && pipe_direction_h_c && edge_q == 0)
+            pipe_bs = 4'd0;
         pipe_alpha = edge_alpha_q;
         pipe_beta = edge_beta_q;
         case (pipe_bs)
@@ -1022,6 +1027,7 @@ module deblock_filter_ctrl #(
             mb_x_q <= '0; mb_y_q <= '0;
             qpy_q <= 6'd0; above_qp_q <= 6'd0; left_qp_q <= 6'd0;
             mb_inter_q <= 1'b0;
+            unfiltered_top_q <= 1'b0;
             above_inter_q <= 1'b0;
             left_inter_q <= 1'b0;
             mb_mv_x_q <= 16'sd0; mb_mv_y_q <= 16'sd0;
@@ -1325,6 +1331,7 @@ module deblock_filter_ctrl #(
                         mb_x_q <= work_mb_x; mb_y_q <= work_mb_y;
                         qpy_q <= work_effective_qpy;
                         mb_inter_q <= work_inter;
+                        unfiltered_top_q <= work_unfiltered_top;
                         mb_mv_x_q <= work_mv_l0_x;
                         mb_mv_y_q <= work_mv_l0_y;
                         mb_luma_nz_q <= work_luma_nz_4x4;

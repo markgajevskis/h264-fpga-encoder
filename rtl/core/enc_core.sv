@@ -5,8 +5,12 @@
 //
 // Pulse frame_start while idle with the picture controls stable. The next clock resets the
 // datapath. An IDR picture starts with the sequence and picture parameter sets (SPS and PPS).
-// A P picture starts directly with its slice. The end of the slice header starts the engine.
+// A P picture repeats them at cycle_start, with a recovery point for cycles of up to 16
+// pictures. Only the first slice header starts the engine. Later headers hold off the coder
+// while the engine continues. Row flags travel with each macroblock from search to handoff.
+// Set src_flags.slice_start at least one clock before the grant of the row's first macroblock.
 //
+// frame_drop enables removal of sparse unit levels in inter luma before reconstruction.
 // For each raster position, supply the slot numbers, QP and coding data on src_req && src_valid.
 // Both read ports return four samples one clock after the address, first sample in bits 7:0.
 // Hold each slot until its release pulse. The engine can reconstruct the next macroblock while
@@ -44,6 +48,9 @@ module enc_core #(
     input  wire                    rst,
     input  wire                    frame_start,
     input  wire                    frame_is_p,
+    input  wire                    frame_drop,
+    input  wire                    cycle_start,
+    input  wire [4:0]              recovery_count,
     input  wire [3:0]              frame_num,
     input  wire [5:0]              qp,
     // qp sets the PPS initial QP. Its sum with slice_qp_delta must be in 0..51.
@@ -70,6 +77,8 @@ module enc_core #(
     input  wire                   src_pred_slot,
     output wire [7:0]             pred_rd_addr,
     input  wire [31:0]            pred_rd_data,
+    // Position of the row in its slice and in the refreshed band.
+    input  slice_rows_pkg::row_flags_t src_flags,
     // High with a candidate for P16x16, low for an intra macroblock. The vector is in quarter
     // samples, within +/-67 horizontally and +/-19 vertically. In a P picture every macroblock
     // comes with a predictor slot, also one without a candidate, and returns it.
@@ -118,6 +127,7 @@ module enc_core #(
         S_SPS_FLUSH, S_SPS_DRAIN,
         S_PPS_SC, S_PPS_HEADER, S_PPS_KICK, S_PPS_BODY, S_PPS_WAIT,
         S_PPS_FLUSH, S_PPS_DRAIN,
+        S_SEI_SC, S_SEI_BODY,
         S_SLICE_SC, S_SLICE_HEADER, S_SH_KICK, S_SH_BODY, S_SLICE_BODY,
         S_SLICE_STOP, S_SLICE_FLUSH, S_SLICE_DRAIN,
         S_DEBLOCK_WAIT, S_DONE
@@ -132,7 +142,12 @@ module enc_core #(
     wire signed [7:0] slice_qp_sum_c = $signed({2'b00, qp}) +
                                        $signed({slice_qp_delta[6], slice_qp_delta});
     logic [3:0] idr_pic_id_q;
-    logic frame_is_p_q;
+    logic frame_is_p_q, frame_drop_q, cycle_start_q;
+    logic [4:0] recovery_count_q;
+    logic [MB_IDX_W-1:0] first_mb_q;
+    logic slice_unfiltered_q;
+    logic entropy_slice_last_q;
+    slice_rows_pkg::row_flags_t engine_flags;
     logic [3:0] frame_num_q;
     wire sub_rst = rst || (state_q == S_FRAME_RESET);
 
@@ -202,13 +217,13 @@ module enc_core #(
 
     // The level bank checks for an outstanding handoff before processing a release.
     // Let the engine switch banks only from the clock after release.
-    assign engine_handoff_ready = !pending_q;
+    assign engine_handoff_ready = !pending_q && state_q == S_SLICE_BODY;
     assign entropy_release = entropy_completed_q && !entropy_release_hold;
     assign ownership_violation_q = engine_ownership_violation;
 
     mb_engine #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_mb_engine (
         .clk(clk), .rst(sub_rst), .frame_start(engine_frame_start),
-        .frame_is_p(frame_is_p_q),
+        .frame_is_p(frame_is_p_q), .frame_drop(frame_drop_q),
         .frame_qp(slice_qp_q),
         .requested_qp(requested_qp),
         .src_req(engine_src_req),
@@ -220,6 +235,7 @@ module enc_core #(
         .pred_release(pred_release), .pred_release_slot(pred_release_slot),
         .src_pred_slot(src_pred_slot),
         .pred_rd_addr(pred_rd_addr), .pred_rd_data(pred_rd_data),
+        .src_flags(src_flags), .mb_flags(engine_flags),
         .src_candidate(src_candidate),
         .recon_admit_hold(!deblock_mb_admit),
         .mv_query_mb_x(mv_query_mb_x), .mv_query_has_top(mv_query_has_top),
@@ -278,6 +294,7 @@ module enc_core #(
         .recon_mb_y(engine_recon_mb_y),
         .recon_effective_qpy(engine_recon_effective_qpy),
         .recon_inter(engine_recon_inter),
+        .recon_unfiltered_top(engine_flags.unfiltered_top),
         .recon_mv_l0_x(engine_recon_mv_l0_x),
         .recon_mv_l0_y(engine_recon_mv_l0_y),
         .recon_luma_nz_4x4(engine_recon_luma_nz_4x4),
@@ -307,6 +324,8 @@ module enc_core #(
     // A handoff starts one macroblock. The packetizer can stall the coder's output.
     logic [MB_IDX_W-1:0] entropy_mb_idx_q;
 
+    wire slice_last = engine_flags.slice_end && handoff_mb_x == MB_X_W'(W_MBS - 1);
+    wire picture_last = entropy_mb_idx_q == MB_IDX_W'(N_MBS - 1);
     logic epb_in_ready;
     mb_entropy_coder #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_entropy (
         .clk(clk), .rst(sub_rst), .frame_start(engine_frame_start),
@@ -316,8 +335,8 @@ module enc_core #(
         .mb_is_p16(engine_mb_is_p16),
         .mvd_l0_x(engine_mvd_l0_x),
         .mvd_l0_y(engine_mvd_l0_y),
-        .frame_last(engine_mb_idx == MB_IDX_W'(N_MBS-1)),
-        .mb_x(handoff_mb_x), .mb_y(handoff_mb_y),
+        .slice_last(slice_last), .slice_first_row(engine_flags.slice_start),
+        .mb_x(handoff_mb_x),
         .i16_mode(engine_i16_mode), .chroma_mode(engine_chroma_mode),
         .cbp_luma_ac(engine_cbp_luma_ac), .cbp_chroma(engine_cbp_chroma),
         .mb_is_inxn(engine_mb_is_inxn),
@@ -341,10 +360,12 @@ module enc_core #(
             pending_q <= 1'b0;
             entropy_completed_q <= 1'b0;
             entropy_mb_idx_q <= '0;
+            entropy_slice_last_q <= 1'b0;
         end else begin
             if (engine_handoff) begin
                 pending_q <= 1'b1;
                 entropy_mb_idx_q <= engine_mb_idx;
+                entropy_slice_last_q <= slice_last;
             end
             if (entropy_done)
                 entropy_completed_q <= 1'b1;
@@ -375,12 +396,13 @@ module enc_core #(
         .wr_valid(pps_wr_valid), .wr_data(pps_wr_data));
     slice_header_writer u_sh (.clk(clk), .rst(sub_rst), .start(sh_start),
         .frame_is_p(frame_is_p_q), .frame_num(frame_num_q),
+        .first_mb_in_slice(12'(first_mb_q)), .unfiltered_top(slice_unfiltered_q),
         .idr_pic_id(idr_pic_id_q), .slice_qp_delta(slice_qp_delta_q),
         .done(sh_done),
         .wr_valid(sh_wr_valid), .wr_n(sh_wr_n), .wr_data(sh_wr_data));
 
     // ---- Payload packing and emulation prevention ----
-    // One bit writer serves all three units. Only payload bytes pass through the packetizer.
+    // The parameter sets and slices share one bit writer. Only payload bytes pass through the packetizer.
     logic bw_wr_valid;
     logic [3:0] bw_wr_n;
     logic [7:0] bw_wr_data;
@@ -437,7 +459,22 @@ module enc_core #(
     assign sps_start = (state_q == S_SPS_KICK);
     assign pps_start = (state_q == S_PPS_KICK);
     assign sh_start = (state_q == S_SH_KICK);
-    assign engine_frame_start = (state_q == S_SH_BODY) && sh_done;
+    assign engine_frame_start = (state_q == S_SH_BODY) && sh_done && first_mb_q == 0;
+
+    // Recovery point payload: ue(count), exact_match_flag, three zeros and alignment.
+    // The NAL header and payload type are both 06. No pair of zero bytes can occur.
+    function automatic logic [15:0] recovery_payload(input logic [3:0] count);
+        logic [4:0] code;
+        code = {1'b0, count} + 5'd1;
+        if (count == 0) return 16'hc400;
+        if (count <= 2) return {1'b0, code[1:0], 5'b10001, 8'd0};
+        if (count <= 6) return {2'b0, code[2:0], 5'b10001, 6'd0};
+        if (count <= 14) return {3'b0, code[3:0], 5'b10001, 4'd0};
+        return 16'h0844;
+    endfunction
+    wire [15:0] sei_payload = recovery_payload(recovery_count_q[3:0]);
+    wire sei_short = recovery_count_q < 3;
+    wire sei_last = drain_q == (sei_short ? 4'd4 : 4'd5);
 
     // ---- Annex B byte stream ----
     // Send 00 00 00 01 followed by the NAL header directly, then select the escaped payload.
@@ -445,12 +482,22 @@ module enc_core #(
         out_valid = 1'b0;
         out_data = 8'd0;
         unique case (state_q)
-            S_SPS_SC, S_PPS_SC, S_SLICE_SC: begin
+            S_SPS_SC, S_PPS_SC, S_SEI_SC, S_SLICE_SC: begin
                 out_valid = 1'b1;
                 out_data = (sc_idx_q == 2'd3) ? 8'h01 : 8'h00;
             end
             S_SPS_HEADER: begin out_valid = 1'b1; out_data = 8'h67; end
             S_PPS_HEADER: begin out_valid = 1'b1; out_data = 8'h68; end
+            S_SEI_BODY: begin
+                out_valid = 1'b1;
+                case (drain_q)
+                    4'd0, 4'd1: out_data = 8'h06;
+                    4'd2: out_data = sei_short ? 8'd1 : 8'd2;
+                    4'd3: out_data = sei_payload[15:8];
+                    4'd4: out_data = sei_short ? 8'h80 : sei_payload[7:0];
+                    default: out_data = 8'h80;
+                endcase
+            end
             S_SLICE_HEADER: begin
                 out_valid = 1'b1;
                 out_data = frame_is_p_q ? 8'h41 : 8'h65;
@@ -471,7 +518,7 @@ module enc_core #(
         state_d = state_q;
         unique case (state_q)
             S_IDLE:          state_d = frame_start ? S_FRAME_RESET : S_IDLE;
-            S_FRAME_RESET:   state_d = frame_is_p_q ? S_SLICE_SC : S_SPS_SC;
+            S_FRAME_RESET:   state_d = frame_is_p_q && !cycle_start_q ? S_SLICE_SC : S_SPS_SC;
             S_SPS_SC:        state_d = (sc_idx_q == 2'd3) ? S_SPS_HEADER : S_SPS_SC;
             S_SPS_HEADER:    state_d = S_SPS_KICK;
             S_SPS_KICK:      state_d = S_SPS_BODY;
@@ -485,17 +532,19 @@ module enc_core #(
             // An idle clock before the flush. The payload already has its stop bit.
             S_PPS_WAIT:      state_d = S_PPS_FLUSH;
             S_PPS_FLUSH:     state_d = S_PPS_DRAIN;
-            S_PPS_DRAIN:     state_d = (drain_q == 4'd7) ? S_SLICE_SC : S_PPS_DRAIN;
+            S_PPS_DRAIN:     state_d = (drain_q == 4'd7) ?
+                (cycle_start_q && !recovery_count_q[4] ? S_SEI_SC : S_SLICE_SC) : S_PPS_DRAIN;
+            S_SEI_SC:        state_d = (sc_idx_q == 2'd3) ? S_SEI_BODY : S_SEI_SC;
+            S_SEI_BODY:      state_d = sei_last ? S_SLICE_SC : S_SEI_BODY;
             S_SLICE_SC:      state_d = (sc_idx_q == 2'd3) ? S_SLICE_HEADER : S_SLICE_SC;
             S_SLICE_HEADER:  state_d = S_SH_KICK;
             S_SH_KICK:       state_d = S_SH_BODY;
             S_SH_BODY:       state_d = sh_done ? S_SLICE_BODY : S_SH_BODY;
-            S_SLICE_BODY:    state_d = (entropy_release &&
-                (entropy_mb_idx_q == MB_IDX_W'(N_MBS-1))) ? S_SLICE_STOP : S_SLICE_BODY;
+            S_SLICE_BODY:    state_d = (entropy_release && entropy_slice_last_q) ? S_SLICE_STOP : S_SLICE_BODY;
             S_SLICE_STOP:    state_d = S_SLICE_FLUSH;
             S_SLICE_FLUSH:   state_d = S_SLICE_DRAIN;
             S_SLICE_DRAIN:   state_d = (drain_q == 4'd7) ?
-                (deblock_complete ? S_DONE : S_DEBLOCK_WAIT) : S_SLICE_DRAIN;
+                (picture_last ? (deblock_complete ? S_DONE : S_DEBLOCK_WAIT) : S_SLICE_SC) : S_SLICE_DRAIN;
             S_DEBLOCK_WAIT:  state_d = deblock_complete ? S_DONE : S_DEBLOCK_WAIT;
             S_DONE:          state_d = S_IDLE;
             default:         state_d = S_IDLE;
@@ -512,12 +561,17 @@ module enc_core #(
             slice_qp_delta_q <= 7'sd0;
             idr_pic_id_q <= 4'd0;
             frame_is_p_q <= 1'b0;
+            frame_drop_q <= 1'b0;
             frame_num_q <= 4'd0;
             done <= 1'b0;
         end else begin
             state_q <= state_d;
             done <= (state_d == S_DONE);
             if ((state_q == S_IDLE) && frame_start) begin
+                cycle_start_q <= cycle_start;
+                recovery_count_q <= recovery_count;
+                first_mb_q <= '0;
+                slice_unfiltered_q <= 1'b0;
                 qp_q <= qp;
                 slice_qp_q <= slice_qp_sum_c[5:0];
                 slice_qp_delta_q <= slice_qp_delta;
@@ -529,20 +583,59 @@ module enc_core #(
 `endif
                 idr_pic_id_q <= idr_pic_id;
                 frame_is_p_q <= frame_is_p;
+                frame_drop_q <= frame_drop;
                 frame_num_q <= frame_is_p ? frame_num : 4'd0;
             end
-            if ((state_q == S_SPS_SC) || (state_q == S_PPS_SC) ||
+            // At handoff the effective QP includes this macroblock's delta, if present.
+            // Save it before the tail can adopt a macroblock from the next slice.
+            if (engine_handoff && slice_last) begin
+                first_mb_q <= engine_mb_idx + 1'b1;
+                slice_unfiltered_q <= engine_flags.unfiltered_next;
+                slice_qp_delta_q <= $signed({1'b0, engine_recon_effective_qpy}) - $signed({1'b0, qp_q});
+            end
+            if ((state_q == S_SPS_SC) || (state_q == S_PPS_SC) || (state_q == S_SEI_SC) ||
                 (state_q == S_SLICE_SC))
                 sc_idx_q <= sc_idx_q + 2'd1;
             else
                 sc_idx_q <= 2'd0;
             if ((state_q == S_SPS_DRAIN) || (state_q == S_PPS_DRAIN) ||
-                (state_q == S_SLICE_DRAIN))
+                (state_q == S_SLICE_DRAIN) || (state_q == S_SEI_BODY))
                 drain_q <= drain_q + 4'd1;
             else
                 drain_q <= 4'd0;
         end
     end
+
+`ifndef SYNTHESIS
+    // Cross-check the two handoffs by row, even when the front has entered another slice.
+    slice_rows_pkg::row_flags_t checked_flags [H_MBS];
+    logic header_ready_q;
+    logic [MB_IDX_W-1:0] header_first_q;
+    always_ff @(posedge clk) begin
+        if (sub_rst) begin
+            header_ready_q <= 1'b0;
+            header_first_q <= '0;
+        end else begin
+            if (src_valid && src_req) begin
+                if (src_mb_x == 0) checked_flags[src_mb_y] <= src_flags;
+                else if (checked_flags[src_mb_y] !== src_flags)
+                    $fatal(1, "enc_core: row flags changed within row %0d", src_mb_y);
+            end
+            if (sh_done) begin
+                header_ready_q <= 1'b1;
+                header_first_q <= first_mb_q;
+            end
+            if (engine_handoff) begin
+                if (engine_flags !== checked_flags[handoff_mb_y])
+                    $fatal(1, "enc_core: misplaced flags at row %0d", handoff_mb_y);
+                if (!header_ready_q || state_q != S_SLICE_BODY ||
+                    ((engine_flags.slice_start && handoff_mb_x == 0) !== (engine_mb_idx == header_first_q)))
+                    $fatal(1, "enc_core: missing slice header for macroblock %0d", engine_mb_idx);
+                if (slice_last) header_ready_q <= 1'b0;
+            end
+        end
+    end
+`endif
 
     // ---- Rate control statistics ----
     // Register the coder's counts on entropy_done, independently of any delay in bank release.

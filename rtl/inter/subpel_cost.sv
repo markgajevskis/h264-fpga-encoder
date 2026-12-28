@@ -6,7 +6,8 @@
 // then the next winner by a quarter sample. Each step compares the centre before its eight
 // neighbours in raster order. Ties keep the earlier vector.
 //
-// Pulse mb_start to discard all captures and results. In subsequent clocks the first mvp_arm
+// Pulse mb_start with limit_mv to restrict winners to the rows above the refresh band.
+// The pulse clears captures and results. In subsequent clocks the first mvp_arm
 // captures the predictor and the first lambda_arm with lambda_valid captures lambda.
 // Hold the finalist list from list_final through the whole-sample selection. Send full SADs
 // in order, then one set of eight SADs per step after the preceding winner is valid.
@@ -25,6 +26,7 @@ module subpel_cost #(
     input  wire                      rst,
     // Predictor bounds are +/-67 horizontally and +/-19 vertically in quarter samples.
     input  wire                      mb_start,
+    input  wire                      limit_mv,
     input  wire                      mvp_arm,
     input  wire signed [15:0]        mvp_x,
     input  wire signed [15:0]        mvp_y,
@@ -112,6 +114,10 @@ module subpel_cost #(
 
     // ---- Macroblock inputs ----
     // Both captures must complete before the first term can issue.
+    logic limit_q;
+    always_ff @(posedge clk)
+        if (mb_start) limit_q <= limit_mv;
+
     logic              mvp_cap_q, lam_cap_q;
     logic signed [7:0] mvp_x_q;
     logic signed [5:0] mvp_y_q;
@@ -183,6 +189,15 @@ module subpel_cost #(
         end
     end
 
+    // Carry eligibility beside the bit cost. Whole vertical offsets may reach zero.
+    // Fractional offsets need room for three extra lines of the interpolation filter.
+    logic t1_allowed, t2_allowed, t3_allowed;
+    always_ff @(posedge clk) begin
+        t1_allowed <= !limit_q || tv_y < -6'sd8 || (tv_y <= 0 && tv_y[1:0] == 0);
+        t2_allowed <= t1_allowed;
+        t3_allowed <= t2_allowed;
+    end
+
     logic                      t1_v, t2_v, t3_v;
     logic [4:0]                t1_dst, t2_dst, t3_dst;
     logic signed [8:0]         t1_mvd_x;
@@ -216,7 +231,7 @@ module subpel_cost #(
 
     // Each scan finishes before the next issues terms. Reuse locations 0..4 for whole vectors
     // and 0..7 for each refinement. Valid bits protect against reading a preceding scan's terms.
-    (* ram_style = "distributed" *) logic [11:0] term_mem [16];
+    (* ram_style = "distributed" *) logic [12:0] term_mem [16];
     logic [8:0]  wterm_v;
     logic [7:0]  rterm_v;
     // Subtract modulo eight with an unsigned index so positions 4..7 remain positive.
@@ -225,7 +240,7 @@ module subpel_cost #(
     wire         whole_term = int'(t3_dst) < NW;
     wire [3:0]   term_wr = whole_term ? t3_dst[3:0] : {1'b0, r_dst};
     always_ff @(posedge clk)
-        if (t3_v && !rst_q && !mb_start) term_mem[term_wr] <= t3_term;
+        if (t3_v && !rst_q && !mb_start) term_mem[term_wr] <= {t3_allowed, t3_term};
 
     // ---- Whole-sample scan ----
     // Use a matching SAD on arrival if its bit cost is ready. Save early SADs for their turn.
@@ -242,7 +257,8 @@ module subpel_cost #(
     wire [16:0] ws_sad = wsad_v[ws_i] ? wsad_q[ws_i] : full_sad;
     wire        ws_go = ws_sad_ok && wterm_v[ws_i];
     wire        full_in = full_valid && int'(full_index) < NW;
-    wire        best_take = wcost_valid && (wcost_index == 4'd0 || wcost < best_cost_q);
+    logic       scan_allowed_q;
+    wire        best_take = wcost_valid && scan_allowed_q && (wcost_index == 4'd0 || wcost < best_cost_q);
     wire        scan_last = wcost_valid && int'(wcost_index) == NW - 1;
 
     logic signed [7:0] cand_x_c;
@@ -279,10 +295,11 @@ module subpel_cost #(
     // Both scans share one memory read and one cost adder.
     wire [3:0]   term_rd = add_v ? {1'b0, add_g} : ws_i;
     wire [16:0]  scan_sad = add_v ? add_sad : ws_sad;
-    wire [16:0]  scan_sum = scan_sad + {5'd0, term_mem[term_rd]};
+    wire [16:0]  scan_sum = scan_sad + {5'd0, term_mem[term_rd][11:0]};
+    always_ff @(posedge clk) scan_allowed_q <= term_mem[term_rd][12];
     logic [16:0] scan_sad_q;
 
-    wire         w_take = a_v_q && a_cost_q < b_cost_q;
+    wire         w_take = a_v_q && scan_allowed_q && a_cost_q < b_cost_q;
     wire         w_centre = w_take ? 1'b0 : b_centre_q;
     wire [2:0]   w_g = w_take ? a_g_q : b_g_q;
     wire [16:0]  w_cost = w_take ? a_cost_q : b_cost_q;

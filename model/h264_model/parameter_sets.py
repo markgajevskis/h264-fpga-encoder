@@ -1,7 +1,7 @@
 # Copyright 2026 Mark Gajevskis
 # SPDX-License-Identifier: Apache-2.0
 
-"""Baseline parameter sets (H.264 clauses 7.3.2.1, 7.3.2.2 and Annex A)."""
+"""Baseline parameter sets and recovery points (H.264 clauses 7.3.2, A and D)."""
 
 from operator import index
 
@@ -60,3 +60,13 @@ def pps(qp: int) -> bytes:
     bw.se(0)  # chroma_qp_index_offset
     bw.write_bits(3, 0b100)  # deblocking_filter_control_present_flag only
     return nal(8, 3, bw.finish())
+
+
+def recovery_point(count: int) -> bytes:
+    """Signal exact recovery after count pictures (H.264 clause D.1.7)."""
+    bw = BitWriter()
+    bw.ue(count)
+    bw.write_bits(4, 0b1000)  # exact match, unbroken link, no slice group change
+    # The odd length of ue(v) means the payload always needs alignment.
+    payload = bw.finish()
+    return nal(6, 0, bytes([6, len(payload)]) + payload + b"\x80")

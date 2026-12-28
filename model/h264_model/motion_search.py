@@ -33,7 +33,7 @@ def _finalists(ref: Reference, x: int, y: int, source: np.ndarray) -> list[Vecto
 
 
 def search(
-    ref: Reference, x: int, y: int, source: np.ndarray, predictor: Vector, weight: int
+    ref: Reference, x: int, y: int, source: np.ndarray, predictor: Vector, weight: int, limit_mv: bool = False
 ) -> tuple[Vector, int]:
     """Score zero and four finalists, then refine twice. The first minimum wins."""
     candidates = _finalists(ref, x, y, source)
@@ -49,6 +49,10 @@ def search(
                 if dx or dy
             ]
         for mv in candidates:
+            # Fractional vertical positions need three more lines below the integer position.
+            v = mv[1]
+            if limit_mv and not (v < -8 or (v <= 0 and v % 4 == 0)):
+                continue
             sad = int(np.abs(ref.block(x, y, mv) - source).sum())
             cost = sad + weight * mvd_bits(mv, predictor)
             if cost < best_cost:

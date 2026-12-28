@@ -3,11 +3,12 @@
 
 """Source-based intra mode selection and reconstructed prediction edges."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from .intra_prediction import Edges, predict4
+from .rows import Row
 from .scan import LUMA
 
 Planes = tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -32,6 +33,7 @@ class Position:
     decoded: Planes
     x: int
     y: int
+    row: Row = field(default_factory=Row)
 
     def region(self, component: int) -> tuple[slice, slice]:
         """Locate the component in picture coordinates."""
@@ -46,7 +48,8 @@ class Position:
         """The preview sees source samples on the left and decoded samples above."""
         plane = self.decoded[component]
         n = 16 if component == 0 else 8
-        return Edges.read(plane, self.source[component] if preview else plane, self.x * n, self.y * n, n)
+        left = self.source[component] if preview else plane
+        return Edges.read(plane, left, self.x * n, self.y * n, n, self.row.slice_start)
 
 
 _ROW, _COL = np.array(LUMA).T * 4

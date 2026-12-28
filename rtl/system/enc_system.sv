@@ -7,8 +7,8 @@
 // sends filtered samples to the writer while the byte FIFO feeds the output.
 //
 // Present frame_start with frame_ready to queue one request, including identifiers,
-// frame_gap and set_* values. Start with an IDR picture. Use an even macroblock width
-// for aligned chroma reads. Input may run ahead of encoding. Send each pair of luma
+// row counts, frame_drop, frame_gap and set_* values. Start with an IDR picture.
+// Use an even macroblock width for aligned chroma reads. Input may run ahead of encoding. Send each pair of luma
 // lines with the interleaved Cb/Cr line between them, two samples per beat, low byte first.
 // Hold valid and payload until ready on both streams and on memory commands and data.
 // Write responses last one clock and cannot wait. Returns follow command order per direction.
@@ -37,6 +37,9 @@ module enc_system #(
     input  wire               frame_start,
     output wire               frame_ready,
     input  wire               frame_is_p,
+    input  wire [9:0]         frame_slice_rows,     // Macroblock rows per slice, zero for no regular cuts.
+    input  wire [9:0]         frame_refresh_rows,   // Intra rows per P picture, zero to stop the cycle.
+    input  wire               frame_drop,           // Drop sparse unit levels in inter luma.
     input  wire [3:0]         frame_num,
     input  wire [3:0]         idr_pic_id,
     // Keep the QP stable until all requested pictures finish in memory and on the stream.
@@ -113,7 +116,7 @@ module enc_system #(
     // adapter and runs to commit. Remember short completion pulses across independent waits.
     typedef enum logic [1:0] {SQ_IDLE, SQ_WAIT, SQ_PRIME, SQ_RUN} sq_t;
     sq_t sq;
-    logic pend_v, pend_is_p, cur_is_p;
+    logic pend_v, pend_is_p, cur_is_p, pend_drop, cur_drop;
     logic [3:0] pend_frame_num, pend_idr_pic_id, cur_frame_num, cur_idr_pic_id;
     logic src_frame_start, enc_frame_start;
     wire  prime_done, prime_ok, commit_pulse, writer_ref_valid;
@@ -122,6 +125,7 @@ module enc_system #(
     // Copy the pending settings together so the controller sees stable inputs throughout setup.
     logic       pend_cbr, pend_rc_reset, cur_cbr, cur_rc_reset, rst_req;
     logic [7:0] pend_gap, cur_gap;
+    logic [9:0] pend_slice_rows, pend_refresh_rows, cur_slice_rows, cur_refresh_rows;
     logic [23:0] pend_mean, pend_p_target, pend_idr_target, pend_buf;
     logic [23:0] cur_mean, cur_p_target, cur_idr_target, cur_buf;
     logic [5:0] pend_qp_min, pend_qp_max, cur_qp_min, cur_qp_max;
@@ -145,6 +149,9 @@ module enc_system #(
             cur_is_p <= 1'b0; cur_frame_num <= '0; cur_idr_pic_id <= '0;
             src_frame_start <= 1'b0; enc_frame_start <= 1'b0;
             pend_cbr <= 1'b0; pend_rc_reset <= 1'b0; pend_gap <= '0;
+            pend_drop <= 1'b0; cur_drop <= 1'b0;
+            pend_slice_rows <= '0; pend_refresh_rows <= '0;
+            cur_slice_rows <= '0; cur_refresh_rows <= '0;
             pend_mean <= '0; pend_p_target <= '0; pend_idr_target <= '0; pend_buf <= '0;
             pend_qp_min <= '0; pend_qp_max <= '0;
             cur_cbr <= 1'b0; cur_rc_reset <= 1'b0; cur_gap <= '0;
@@ -163,9 +170,10 @@ module enc_system #(
             // Remember prime_done if the core or rate controller needs more time.
             if (sq == SQ_PRIME && prime_done && !src_frame_start) prime_seen <= 1'b1;
             if (frame_start && !pend_v) begin
-                pend_v <= 1'b1; pend_is_p <= frame_is_p;
+                pend_v <= 1'b1; pend_is_p <= frame_is_p; pend_drop <= frame_drop;
                 pend_frame_num <= frame_num; pend_idr_pic_id <= idr_pic_id;
                 pend_cbr <= set_cbr; pend_gap <= frame_gap;
+                pend_slice_rows <= frame_slice_rows; pend_refresh_rows <= frame_refresh_rows;
                 pend_mean <= set_mean; pend_p_target <= set_p_target;
                 pend_idr_target <= set_idr_target; pend_buf <= set_buf;
                 pend_qp_min <= set_qp_min; pend_qp_max <= set_qp_max;
@@ -176,10 +184,11 @@ module enc_system #(
             end
             unique case (sq)
                 SQ_IDLE: if (pend_v) begin
-                    cur_is_p <= pend_is_p;
+                    cur_is_p <= pend_is_p; cur_drop <= pend_drop;
                     cur_frame_num <= pend_frame_num;
                     cur_idr_pic_id <= pend_idr_pic_id;
                     cur_cbr <= pend_cbr; cur_rc_reset <= pend_rc_reset; cur_gap <= pend_gap;
+                    cur_slice_rows <= pend_slice_rows; cur_refresh_rows <= pend_refresh_rows;
                     cur_mean <= pend_mean; cur_p_target <= pend_p_target;
                     cur_idr_target <= pend_idr_target; cur_buf <= pend_buf;
                     cur_qp_min <= pend_qp_min; cur_qp_max <= pend_qp_max;
@@ -279,6 +288,9 @@ module enc_system #(
     wire [7:0] pred_rd_addr;
     wire [31:0] pred_rd_data;
     wire src_candidate;
+    slice_rows_pkg::row_flags_t src_flags;
+    wire cycle_start;
+    wire [4:0] recovery_count;
     wire signed [15:0] src_mv_l0_x_qpel, src_mv_l0_y_qpel;
     wire [5:0] src_requested_qp;
     wire [16:0] src_p16_y_sad;
@@ -310,6 +322,7 @@ module enc_system #(
         .mv_query_left_mv_x(mv_query_left_mv_x), .mv_query_left_mv_y(mv_query_left_mv_y),
         .clk(clk), .rst(rst), .frame_start(src_frame_start),
         .frame_is_p(cur_is_p),
+        .frame_slice_rows(cur_slice_rows), .frame_refresh_rows(cur_refresh_rows),
         .base_qp(base_qp),
         .lambda_qp(lambda_qp), .lambda_qp_valid(lambda_qp_valid),
         .reference_valid(writer_ref_valid),
@@ -322,6 +335,7 @@ module enc_system #(
         .p_decided(p_decided),
         .src_pred_slot(src_pred_slot),
         .pred_rd_addr(pred_rd_addr), .pred_rd_data(pred_rd_data),
+        .src_flags(src_flags), .cycle_start(cycle_start), .recovery_count(recovery_count),
         .src_candidate(src_candidate),
         .src_mv_l0_x_qpel(src_mv_l0_x_qpel), .src_mv_l0_y_qpel(src_mv_l0_y_qpel),
         .src_requested_qp(src_requested_qp),
@@ -336,8 +350,9 @@ module enc_system #(
     );
 
     // ---- Macroblock core ----
-    // With rate control the controller supplies the slice QP and the macroblock QP. The slice header
-    // signals the difference from the base QP. With constant QP the adapter supplies the macroblock QP.
+    // With rate control the controller supplies the macroblock QP and that of the first slice, whose
+    // header signals the difference from the base QP. Later slices start with the QP the decoder has.
+    // With constant QP the adapter supplies the macroblock QP.
     wire [5:0] core_requested_qp = core_cbr ? rc_mb_qp : src_requested_qp;
     wire signed [6:0] core_slice_qp_delta = core_cbr
         ? ($signed({1'b0, rc_slice_qp}) - $signed({1'b0, base_qp})) : 7'sd0;
@@ -360,7 +375,7 @@ module enc_system #(
         .mv_query_left_mv_x(mv_query_left_mv_x), .mv_query_left_mv_y(mv_query_left_mv_y),
         .mv_query_mvp_x(mv_query_mvp_x), .mv_query_mvp_y(mv_query_mvp_y),
         .clk(clk), .rst(rst), .frame_start(enc_frame_start),
-        .frame_is_p(cur_is_p), .frame_num(cur_frame_num),
+        .frame_is_p(cur_is_p), .frame_drop(cur_drop), .frame_num(cur_frame_num),
         .qp(base_qp), .slice_qp_delta(core_slice_qp_delta), .requested_qp(core_requested_qp),
         .idr_pic_id(cur_idr_pic_id),
         .src_req(enc_src_req), .src_mb_x(enc_src_mb_x), .src_mb_y(enc_src_mb_y),
@@ -370,6 +385,7 @@ module enc_system #(
         .pred_release(pred_release), .pred_release_slot(pred_release_slot),
         .src_pred_slot(src_pred_slot),
         .pred_rd_addr(pred_rd_addr), .pred_rd_data(pred_rd_data),
+        .src_flags(src_flags), .cycle_start(cycle_start), .recovery_count(recovery_count),
         .src_candidate(src_candidate),
         .src_mv_l0_x_qpel(src_mv_l0_x_qpel), .src_mv_l0_y_qpel(src_mv_l0_y_qpel),
         // The core compares the P16x16 candidate with intra and signals its decision to the search.

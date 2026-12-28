@@ -19,31 +19,45 @@ someone who connects them to a design. All paths are relative to the directory o
 
 It takes progressive video, 4:2:0 with 8 bits per sample, and writes an H.264 byte stream (Annex B).
 
+**Terms**
+
+- An IDR picture starts a new sequence of references. A P picture can use the preceding coded picture.
+- A macroblock covers 16x16 luma samples and the corresponding colour samples (chroma).
+- QP controls quantisation. A higher QP usually saves bits and loses detail.
+- A NAL unit carries one slice, a set of parameters or an extra message.
+- SPS and PPS give the decoder the sequence and picture parameters. A recovery point SEI tells it when pictures become exact.
+- PSNR measures how closely the decoded samples match the source. Higher values mean a smaller mean square error.
+
 | Item | What is implemented |
 |---|---|
 | Profile and level | Constrained Baseline: `profile_idc` 66, `constraint_set0_flag` and `constraint_set1_flag` 1. Level 3.1 at 1280x720. |
-| Pictures | IDR and P, one slice per picture. The user chooses the type of every picture. |
+| Pictures | IDR and P. The user chooses the type of every picture. |
+| Slices | A new slice every n macroblock rows. Zero disables these breaks. Refresh can add a break. |
+| Intra refresh | In each P picture a band of up to R rows uses intra coding. Zero disables refresh. |
 | Reference | One: the picture coded before. It is held in external memory. |
 | P macroblocks | 16x16 with one motion vector, skipped, or intra. The choice between inter and intra compares costs. |
 | Motion search | Whole samples from -16 to +16 horizontally and -4 to +4 vertically around the zero vector, then half and quarter samples. |
 | Intra macroblocks | Intra 4x4 with all nine modes. Intra 16x16 with vertical, horizontal and DC. Chroma with DC, horizontal and vertical. |
-| Transform and entropy coding | 4x4 transform, CAVLC. |
-| Deblocking | In the loop, always on, both offsets 0. |
+| Transform and entropy coding | 4x4 transform, CAVLC. On request, isolated small coefficients of inter macroblocks are dropped. |
+| Deblocking | In the loop, both offsets 0, across the edges of slices too. Only the edge below a refreshed band is left out. |
 | Rate control | Per picture: constant QP, or a mean bit rate, for which the encoder chooses a QP for every macroblock row. |
-| Parameter sets | One SPS and one PPS in front of every IDR picture. |
+| Parameter sets | One SPS and one PPS in front of every IDR picture and of every picture that starts a refresh cycle. |
 
 Limits:
 
 - Not implemented: B pictures, CABAC, 8x8 transform, interlace, plane prediction, inter partitions smaller than
-  16x16, several slices.
+  16x16, slices that begin inside a macroblock row.
 - Width and height are multiples of 16. The stream carries no cropping information, so a size such as 1920x1080
   cannot be signalled.
 - The stream carries no VUI: no picture rate, no colour description, no buffer model. A player must be told the
-  picture rate, or it assumes one. There are no SEI messages, access unit delimiters or filler data.
-- The level in the SPS is the lowest one from 1.1 on that allows the picture size: its area, its width and its height. The
-  encoder does not check the limits of the level for picture rate and bit rate. For Level 3.1 these are 30 pictures/s of
-  1280x720, 14 Mbit/s and a coded picture buffer of 1,750,000 bytes. A small picture at a high rate can need a higher level
-  than the one signalled: 352x288 is sent as Level 1.1, which allows 3000 macroblocks/s, or about 7.6 pictures/s of that size.
+  picture rate, or it assumes one. The only SEI message is the
+  recovery point of a refresh cycle. There are no access unit delimiters and no filler data.
+- The SPS gives the lowest level from 1.1 on that allows the area, width and height. Check rates and sizes yourself.
+  Level 3.1 allows 1280x720 at 30 pictures/s. Its limits for slice data (VCL) are 14 Mbit/s and a coded picture buffer
+  of 1,750,000 bytes. At that size and rate, with evenly spaced pictures, the NAL units of each picture after the
+  first may total at most 345,600 bytes (Annex A). At 352x288 the encoder signals Level 1.1, which allows
+  3000 macroblocks/s or about 7.6 pictures/s. A higher rate can need a higher level.
+- To keep the picture order count in range, send an IDR at least every 2^30 coded pictures (414 days at 30 pictures/s).
 - The lowest QP is 10, with rate control 20. Below 10 a strong edge can need a coefficient that is too large for the
   codes of the Baseline profile.
 - The standard allows at most 3200 bits for one macroblock (Annex A). The encoder does not watch this limit, and it has no
@@ -93,6 +107,7 @@ The comment at its head says what it does and how it is timed. In the order of t
 | `h264_enc_720p_axi4` | The same encoder with the bridge to AXI4. |
 | **`rtl/system`** | **Everything between the ports and the core** |
 | `enc_system` | Connects the units of this directory with the core and the motion search, and starts the pictures. |
+| `slice_rows`, `slice_rows_pkg` | Decides for every macroblock row whether it begins a slice and whether it is refreshed; keeps the position of the refresh. |
 | `vid_in_strip_buffer`, `ring_ram` | Input buffer: a ring of 40 luma lines with their chroma. |
 | `mb_row_gate` | Lets the core have a macroblock when the input and reference lines around it are there. |
 | `ref_window_cache` | Reads the lines of the reference picture around the current macroblock row. |
@@ -145,10 +160,10 @@ The comment at its head says what it does and how it is timed. In the order of t
 | `deblock_filter_ctrl` | Order of the edges, and which samples are final. |
 | `deblock_edge_pipe` | Filters one line across an edge per clock. |
 
-Frequent parts of signal names: `_q` at the end mostly for a register or a wire straight from one, `_c` for a combinational
-signal, `_s1`, `_s2` and so on for the stages of a pipeline. In the deblocking filter `p` and `q` are the two sides of an edge.
-`i4`, `i16` and `p16` stand for Intra 4x4, Intra 16x16 and inter 16x16; `inxn` is Intra 4x4 too, after the name `I_NxN` of this
-macroblock type in the standard.
+Frequent parts of signal names: `_q` at the end mostly for a register or a wire straight from one, `_c` for a
+combinational signal, `_s1`, `_s2` and so on for the stages of a pipeline. In the deblocking filter `p` and `q` are the
+two sides of an edge. `i4`, `i16` and `p16` stand for Intra 4x4, Intra 16x16 and inter 16x16; `inxn` is Intra 4x4 too,
+after the name `I_NxN` of this macroblock type in the standard.
 
 ## 3. Parameters
 
@@ -162,28 +177,30 @@ Both top level modules have the same four.
 | `PIC1_BASE` | `28'h020_0000` | Byte address of the second bank, a multiple of 16. A bank has 384 x `W_MBS` x `H_MBS` bytes. The banks must not overlap, and each must end within the 28-bit address range. With both defaults the memory needs 3,479,552 bytes at 1280x720. |
 
 A value outside these rules stops the elaboration with a message. In Verilator the message is a warning
-(`USERFATAL`). It stops Verilator, unless `-Wno-fatal` is given. A value with more bits than its parameter has is cut before the
-check, for example a base address to 28 bits, and only some tools warn about that.
+(`USERFATAL`). It stops Verilator, unless `-Wno-fatal` is given. A value with more bits than its parameter has is cut before
+the check, for example a base address to 28 bits, and only some tools warn about that.
 
 Everything else is fixed: the coding tools of section 1 and the internal architecture.
 
-The sizes simulated so far are 1280x720, 128x80 and, with three pictures each, 64x48, 64x544, 2016x48, 256x80, 128x160,
-256x160, 320x112, 352x288 and 640x480.
+We simulated 1280x720 and 128x80. At nine more sizes we ran three pictures without extra slices, refresh or dropping
+and four with all three. The sizes were 64x48, 64x544, 2016x48, 256x80, 128x160, 256x160, 320x112, 352x288
+and 640x480.
+
+The six random test sizes were 64x48, 64x64, 96x48, 96x80, 128x80 and 160x128. These runs bring the total to 15 sizes.
 
 ## 4. Ports
 
-Every input is sampled on the rising edge of its clock. A valid and a ready signal form a handshake: a transfer takes
-place on an edge with both high, and the sender holds valid and its data until then. The encoder keeps this rule on its
-outputs and expects it on its inputs.
+Except for asynchronous reset assertion on the AXI4 variant, the encoder samples inputs on rising clock edges.
+A transfer takes place when valid and ready are both high at that edge. The sender holds valid and its data until then.
 
 ### Clock and reset
 
 | Port | Direction | Bits | Meaning |
 |---|---|---:|---|
 | `clk` | in | 1 | Clock of the encoder and of every port except `m_axi_*`. |
-| `rst` | in | 1 | Reset, active high, synchronous to `clk`. |
+| `rst` | in | 1 | Active high. Synchronous to `clk` on the native module. On the AXI4 module either reset acts at once and ends synchronously in each clock domain. |
 | `axi_clk` | in | 1 | AXI4 variant only: clock of `m_axi_*`. It may have any relation to `clk`. |
-| `axi_rst` | in | 1 | AXI4 variant only: reset of the memory side, active high. |
+| `axi_rst` | in | 1 | AXI4 only. Active high, with the same effect and timing as `rst` on this module. |
 
 - A reset ends every picture in progress. Discard the part of its stream that has already left, and start again with an
   IDR picture.
@@ -191,11 +208,12 @@ outputs and expects it on its inputs.
   not finish accepted transactions, and an answer to an access from before the reset must not arrive after it.
 - `h264_enc_720p`: hold `rst` for at least two rising edges of `clk`. `frame_ready` can be high during
   reset: keep `frame_start` low until the reset has ended.
-- `h264_enc_720p_axi4`: either reset resets the encoder and both sides of the clock crossing. A pulse of one clock is enough.
-  `frame_ready`, `s_tready` and all valid and ready outputs of `m_axi_*` go low at once, without a clock edge. `m_tvalid` and the
-  status outputs, except five values of the rate control, follow with the next rising edge of `clk`. After both inputs are low,
-  each clock domain leaves the reset with its second rising edge, and the third one is the first at which it takes something. In
-  a simulation these resets need a rising edge: start them low and raise them after a moment.
+- `h264_enc_720p_axi4`: either reset resets the encoder and both sides of the clock crossing. A pulse of one clock is
+  enough. `frame_ready`, `s_tready` and all valid and ready outputs of `m_axi_*` go low at once, without a clock edge.
+  `m_tvalid` and the status outputs, except five values of the rate control, follow with the next rising edge of `clk`.
+  After both inputs are low, each clock domain leaves the reset with its second rising edge, and the third one is the
+  first at which it takes something. In a simulation these resets need a rising edge: start them low and raise them
+  after a moment.
 - No output tells that the encoder has been reset. Reset your own logic on `clk` with it. A pulse of `axi_rst` can be
   shorter than a period of `clk`: a flip-flop that only samples it can miss it, and your logic then goes on with a
   sequence that the encoder has forgotten.
@@ -207,13 +225,16 @@ outputs and expects it on its inputs.
 | `frame_start` | in | 1 | Valid: code one picture. |
 | `frame_ready` | out | 1 | Ready: the request is taken. One request can wait while a picture is coded. |
 | `frame_is_p` | in | 1 | 0: IDR picture. 1: P picture, predicted from the picture before. |
-| `frame_num` | in | 4 | 0 for an IDR picture, then one more for every picture, modulo 16. |
+| `frame_num` | in | 4 | 0 on IDR, then increment modulo 16 for each accepted P picture. Leave it unchanged for omitted source pictures. |
 | `idr_pic_id` | in | 4 | For an IDR picture: a number that differs from that of the IDR picture before. |
+| `frame_slice_rows` | in | 10 | Macroblock rows in a slice. 0, or `H_MBS` and more: one slice per picture, two if a refresh ends inside it. |
+| `frame_refresh_rows` | in | 10 | Rows to refresh per P picture (R). Keep R constant until the cycle ends or an IDR arrives. Zero disables refresh and abandons any cycle. IDR pictures ignore R. |
+| `frame_drop` | in | 1 | P picture: 1 drops small luma coefficients of inter macroblocks. Ignored for an IDR picture. |
 | `qp` | in | 6 | 10 to 51: the constant QP. A value below 10 acts as 10, one above 51 as 51. With rate control the QP at a start, section 6. |
 
-`frame_is_p`, `frame_num` and `idr_pic_id` are taken with the request. `qp` is not: the encoder reads it while it codes
-the picture. Change `qp` only when all requested pictures are complete, stream and memory, and make the
-next picture an IDR picture, because the PPS contains the value too.
+All of them except `qp` are taken with the request. The encoder reads `qp` while it codes the picture. Change `qp` only when
+all requested pictures are complete, stream and memory, and make the next picture an IDR picture, because the PPS contains
+the value too.
 
 ### Rate control
 
@@ -262,8 +283,9 @@ the start of a picture again by itself: reset it.
 | `m_tdata` | out | 8 | The next byte of the stream. |
 | `m_tlast` | out | 1 | High on the last byte of a picture. |
 
-Every NAL unit begins with `00 00 00 01`. An IDR picture consists of SPS (`67`), PPS (`68`) and slice (`65`), a P picture of
-one slice (`41`). The bytes of all pictures one after the other are a playable file.
+Every NAL unit begins with `00 00 00 01`. An IDR picture contains SPS (`67`), PPS (`68`) and slices (`65`).
+A P picture contains slices (`41`). At a cycle start, SPS and PPS precede them, with a recovery point SEI (`06`)
+for cycles of at most 16 pictures (section 5). Concatenate the pictures in order to make an Annex B file.
 
 A FIFO of 4096 bytes stands before this port. When less than half of it is free, the encoder pauses. No byte is lost,
 however long `m_tready` stays low, but a long pause reaches the video input.
@@ -303,15 +325,16 @@ Section 7 has the rules for the memory.
 | `awcache`, `arcache` | `4'b0011` |
 | Outstanding | up to 8 writes and 1 read |
 
-Write data can appear before their address has been accepted, as AXI allows. `axi_fault` (in `clk`) goes high when the encoder
-uses a response other than OKAY, or one with an ID other than 0. Such a response can have waited in the clock crossing before.
-`axi_fault` stays high until reset. The encoder goes on, but the stream is no longer reliable.
+Write data can appear before their address has been accepted, as AXI allows. `axi_fault` (in `clk`) goes high when the
+encoder uses a response other than OKAY, or one with an ID other than 0. Such a response can have waited in the clock
+crossing before. `axi_fault` stays high until reset. The encoder goes on, but the stream is no longer reliable.
 
-Constrain the clock crossing after the two clocks are defined: `read_xdc -ref h264_enc_720p_axi4 syn/h264_enc_720p_axi4.xdc`.
-The file names the crossings inside the encoder only; other paths between the two clocks keep the analysis of your design. It uses
-the names that the pins have after synthesis in Vivado: look for warnings about pins that are not found. In another tool set the
-same limits for the delay of a path without clock skew: into the first register of each pointer synchroniser at most the shorter
-clock period, out of the FIFO memories at most one period of the clock that reads, and no check into the reset synchronisers.
+Constrain the clock crossing after the two clocks are defined: `read_xdc -ref h264_enc_720p_axi4
+syn/h264_enc_720p_axi4.xdc`. The file names the crossings inside the encoder only; other paths between the two clocks
+keep the analysis of your design. It uses the names that the pins have after synthesis in Vivado: look for warnings
+about pins that are not found. In another tool set the same limits for the delay of a path without clock skew: into the
+first register of each pointer synchroniser at most the shorter clock period, out of the FIFO memories at most one
+period of the clock that reads, and no check into the reset synchronisers.
 
 ### Status
 
@@ -348,11 +371,11 @@ All in `clk`, levels. Pictures with `set_cbr` = 0 do not change them.
 | `st_guard` | 16 | Counter of rows at which the buffer was nearly full. The QP is then raised by 4, but not above `set_qp_max`. |
 | `st_overflow` | 16 | Counter of pictures that went over the size of the virtual buffer. |
 
-A reset does not change the five values of the last picture: they are valid after the first picture with rate control. At the end
-of a picture they change in several steps, the last one at most 120 clocks after the first, and no port tells when they are
-complete.
-Read these five twice, 1000 to 3000 clocks apart; two pictures never end so close to each other. Equal readings then belong to
-one picture: the last one, or the one before it if the values had not changed yet. The counters stop at 65535.
+A reset does not change the five values of the last picture: they are valid after the first picture with rate control.
+At the end of a picture they change in several steps, the last one at most 120 clocks after the first, and no port
+tells when they are complete. Read these five twice, 1000 to 3000 clocks apart; two pictures never end so close to each
+other. Equal readings then belong to one picture: the last one, or the one before it if the values had not changed yet.
+The counters stop at 65535.
 
 ## 5. Coding a sequence
 
@@ -361,46 +384,52 @@ pictures by their order.
 
 - Do not hold back the request until the whole picture has been sent. The input buffer holds 40 luma lines. Without
   a request it fills up and `s_tready` stays low.
-- The samples of the next picture can follow at once. After the last beat of a picture `s_tready` is low until the encoder has
-  taken the last macroblock row from the buffer.
+- The samples of the next picture can follow at once. After the last beat of a picture `s_tready` is low until the encoder
+  has taken the last macroblock row from the buffer.
 - One picture can be requested while another one is coded. It starts by itself.
 - The first picture after a reset is an IDR picture. A P picture without a picture before it waits for ever, and no fault
   is reported.
-- Coding begins when the first 16 luma lines of the picture are in the buffer and, for a P picture, when the first rows of
-  the reference have been read.
+- After buffering 16 luma lines the encoder can prepare the picture. For a P picture it also reads the first
+  reference rows. Coding waits for preparation, completion of the preceding coding pass and the starting QP.
 
-This module requests one IDR picture, `PERIOD` - 1 P pictures, and so on:
+With a positive `PERIOD`, this module requests one IDR followed by `PERIOD` - 1 P pictures and repeats.
+With `PERIOD` = 0 it requests one initial IDR and then only P pictures. For refresh use 0 or a period longer than
+a cycle. For example, at 1280x720 with three rows per refresh, use 0 or at least 16. Only accepted requests advance
+`frame_num`. It wraps from 15 to 0 even on a P picture. A cycle start leaves the count running. Keep `enable` low
+when you have no new picture to request.
 
 ```systemverilog
 module picture_requests #(
-    parameter int PERIOD = 10                   // pictures from one IDR to the next, 1 to 65536
+    parameter int PERIOD = 10                   // 0 for one IDR, otherwise 1 to 65536
 ) (
     input  wire        clk,
     input  wire        rst,
     input  wire        enable,                  // request pictures
     output logic       frame_start,
     input  wire        frame_ready,
-    output wire        frame_is_p,
+    output logic       frame_is_p,
     output wire  [3:0] frame_num,
     output logic [3:0] idr_pic_id
 );
-    logic [15:0] position;                      // in the group, 0: IDR
-    assign frame_is_p = position != 16'd0;
+    logic [15:0] position;                      // coded pictures since the last IDR, modulo 65536
     assign frame_num  = position[3:0];
     always_ff @(posedge clk) begin
         if (rst) begin
             frame_start <= 1'b0;
+            frame_is_p  <= 1'b0;
             position    <= 16'd0;
             idr_pic_id  <= 4'd0;
         end else if (!frame_start) begin
             frame_start <= enable;
         end else if (frame_ready) begin         // the request has been taken
             frame_start <= 1'b0;
-            if (int'(position) == PERIOD - 1) begin
+            if (PERIOD != 0 && int'(position) == PERIOD - 1) begin
+                frame_is_p <= 1'b0;
                 position   <= 16'd0;
                 idr_pic_id <= idr_pic_id + 4'd1;
             end else begin
-                position <= position + 16'd1;
+                frame_is_p <= 1'b1;
+                position   <= position + 16'd1;
             end
         end
     end
@@ -424,8 +453,7 @@ s_tlast           0      0      0      0      0      0
 ```
 
 - Clock 1: the request for the IDR picture is taken, and so is the first beat of line Y0 with the samples 1E and 1F.
-- Clock 2: the request occupies the waiting place for one clock, then the IDR picture becomes the current one. Its coding
-  begins later, when its first 16 luma lines are in the buffer.
+- Clock 2: the waiting request becomes the current one. Preparation can begin once the buffer holds 16 luma lines.
 - Clock 3: the request for the first P picture is taken. It waits.
 - From clock 5 on: the request for the second P picture is held until the IDR picture is complete.
 - A line of 128 samples ends in clock 64 with `s_tlast` = 1. Clock 65 has the first beat of line C0.
@@ -436,6 +464,83 @@ that pauses delays the byte. Wait for both before you change `qp`.
 To leave out a source picture, do not request it and do not send its samples. With rate control, count it in `frame_gap`
 of the next request.
 
+### Slices
+
+If a slice goes missing, the decoder can resume at the next slice. Expect errors in the missing rows and, through
+deblocking, in a few lines on either side. Later pictures can copy those errors until refresh or an IDR renews the area.
+
+For positive `frame_slice_rows` = n, every row whose number is a multiple of n begins a slice. Zero leaves only the
+picture start and any break that refresh needs. You can change n on each picture. Each slice adds a start code and
+a header. Its first row loses prediction from above. The filter works across ordinary slice edges, so exact samples
+there need both slices.
+
+For evenly spaced pictures after the first, the slice limit is MaxMBPS / SliceRate / picture rate where Table A-4
+specifies SliceRate. At Level 3.1 and 30 pictures/s this gives 108,000 / 60 / 30 = 60 (Tables A-1 and A-4).
+At 1280x720 the encoder makes at most 45 slices. Check other levels yourself. Some have no such limit.
+
+### Intra refresh
+
+An IDR picture can take several times as many bytes as a P picture. To spread the cost over time, start with an
+IDR and use P pictures that each code a band of rows without a reference. After a full cycle the picture no longer
+depends on pictures before the cycle.
+
+Set R = `frame_refresh_rows`. Zero turns refresh off. For positive R the encoder starts the first band at row 0.
+Each P picture refreshes R rows from the first unrefreshed row, or all remaining rows if fewer than R remain.
+Reaching the bottom ends the cycle. The next cycle starts at row 0. A cycle takes n = `H_MBS` / R
+pictures, rounded up. At 1280x720 with R = 3 that is 15 pictures, half a second at 30 pictures/s.
+
+- Keep R constant until the cycle ends or an IDR arrives. The recovery message, when present, fixes the recovery time
+  at the start. Reducing R or turning refresh off early can make the message wrong. A decoder may then display
+  incorrect rows.
+- Every cycle starts with SPS and PPS. For n up to 16, a recovery point SEI message lets a decoder join here and
+  display exact pictures after n - 1 more coded pictures. This requires R at least `H_MBS` / 16 rounded up (3 at
+  1280x720). Longer cycles still refresh every row, but the count cannot fit the range of `frame_num` (0 to 15).
+  The encoder omits the message. A decoder may wait for an IDR.
+- FFmpeg (version 9.1) cannot join at a cycle whose first picture has `frame_num` 0. It has no reference picture then,
+  drops that picture and can show wrong rows until the next cycle ends. Join at another cycle, or give the
+  decoder any IDR picture from this core with the same picture size first.
+- The row below the band starts a slice even with `frame_slice_rows` = 0. The filter skips the edge above this row.
+  Motion vectors in the row above the band cannot reach below it. These rules keep old errors out of refreshed rows.
+- An IDR, a P picture with R = 0 or a reset ends the cycle. The next cycle starts at row 0.
+- For rate control with one initial IDR use the case with no planned end in section 6.
+
+The model coded four 352x288 clips (18 rows) at 30 pictures/s with targets of 1200, 1500, 600 and 250 kbit/s,
+respectively, and QP limits of 20 and 44. Each run coded 50 pictures. We compared periodic IDR pictures with one
+initial IDR and refresh at the same target. The ranges below use pictures 10 to 49, excluding the initial IDR.
+The size ratio divides the largest picture by the mean bytes per picture allowed by the target rate.
+
+| Schedule | Largest picture / target mean | Mean luma PSNR difference from IDR every 10 pictures |
+|---|---:|---:|
+| IDR picture every 10 pictures | 2.62 to 3.77 | 0 dB |
+| R = 2, cycle of 9 pictures | 1.26 to 2.06 | -0.40 to +1.50 dB |
+| R = 3, cycle of 6 pictures | 1.25 to 1.85 | -0.67 to -0.47 dB |
+
+### Dropping small coefficients
+
+With `frame_drop` = 1 the encoder clears quantised luma levels in inter macroblocks before reconstruction and coding.
+
+1. Clear each 8x8 block whose only nonzero level is 1 or -1.
+2. If at most three nonzero levels remain across the four blocks and each is 1 or -1, clear the whole luma macroblock.
+
+With no luma levels left, the encoder skips only if all chroma levels are zero and the vector matches the skip
+vector that the decoder infers. Dropping does not directly affect chroma levels or intra macroblocks. Filtering can
+change reconstructed samples, including chroma. Later predictions can carry those changes forward. In still areas an
+error can persist until the encoder codes more coefficients or uses intra prediction. At fixed QP, dropping usually
+saves bits and loses some detail. Try a lower QP. Rate control usually lowers it if the pictures shrink.
+
+The model coded five 1280x720 clips at constant QP, each with one IDR and 11 P pictures. Each entry averages the
+five differences from coding the same clip at the same QP without dropping.
+
+| QP | Byte change vs. no dropping | Luma PSNR change vs. no dropping |
+|---:|---:|---:|
+| 22 | -4.8 % | -0.11 dB |
+| 26 | -7.9 % | -0.20 dB |
+| 30 | -14.4 % | -0.37 dB |
+| 34 | -15.5 % | -0.43 dB |
+| 38 | -11.9 % | -0.37 dB |
+
+At equal luma PSNR these clips used 4.1 % fewer bits on average (Bjontegaard rate), from 6.6 % fewer to 0.2 % more.
+
 ## 6. Rate control
 
 With `set_cbr` = 1 the encoder aims at a mean bit rate. The controller plans the size of every picture and corrects the QP
@@ -444,13 +549,13 @@ picture, coded or left out, takes `set_mean` bytes away. The plan for a picture 
 `set_idr_target`. It is smaller when pictures before it were too large or the buffer is nearly full, and larger when they
 were too small.
 
-The QP of a row is chosen when all macroblocks before the row but the last four have been counted. With `W_MBS` = 4 none has been
-counted for the second row, which therefore has the QP of the first. Inside a picture the stream can change the QP only with a
-macroblock that has coefficients or is Intra 16x16. Until the first such macroblock of a row, a decoder keeps the last QP that
-the stream has given.
+The QP of a row is chosen when all macroblocks before the row but the last four have been counted. With `W_MBS` = 4
+none has been counted for the second row, which therefore has the QP of the first. Inside a picture the stream can
+change the QP only with a macroblock that has coefficients or is Intra 16x16. Until the first such macroblock of a row,
+a decoder keeps the last QP that the stream has given.
 
-Compute the inputs with integers and round down, only `T` to the nearest integer. `N` is the number of pictures from one IDR
-picture to the next. An IDR picture gets `W` = 4 times the bytes of a P picture. `T` is the time of a source picture in
+Use integer arithmetic and round down except for `T`, which rounds to the nearest integer. For periodic IDR pictures,
+`N` is the positive interval between them. The IDR target is `W` = 4 times the P target. `T` measures a source picture in
 clocks. Computed with it, the inputs are those of the reference model: 12,499 for `set_mean` at 3 Mbit/s, 30 pictures/s and
 100 MHz, where the direct division gives 12,500.
 
@@ -463,6 +568,10 @@ set_buf        = 5 x set_mean
 set_qp_min     = 20
 set_qp_max     = 44
 ```
+
+For one IDR picture with no planned end, use `set_p_target = set_mean` and `set_idr_target = 4 x set_mean`.
+The model uses these targets when you pass `idr_period=0` to `rate_settings`. Its default buffer of 5 x `set_mean`
+limits the first IDR budget to 3 x `set_mean`. Use `set_buf = 6 x set_mean` to allow the full first IDR target.
 
 Example: 4 Mbit/s at 30 pictures/s and 100 MHz, one IDR picture every 10 pictures.
 
@@ -479,19 +588,19 @@ The function `rate_settings` of the reference model computes them, section 9:
 Rules and limits:
 
 - The controller has been tuned and tested with `W` = 4 and a buffer of 5 pictures.
-- Keep `set_buf` at 1.5 times `set_idr_target` or more. Below that the buffer limits the size of the IDR pictures, even if it is
-  empty before them. With `W` = 4 and a buffer of 5 pictures this is so for `N` above 15, apart from rounding, with a buffer of 6
-  pictures for no `N` (calculated, not tested). Bytes that are in the buffer before an IDR picture reduce the room further.
+- To allow the full IDR target in an empty buffer, reserve at least 1.5 times `set_idr_target` in `set_buf`.
+  With `W` = 4 the five-picture buffer falls short for `N` above 15, apart from rounding. Six pictures suffice for
+  every interval. Bytes already in the buffer reduce the room further.
 - A change of the rate needs neither `rc_reset` nor an IDR picture.
-- The controller starts anew by itself after a reset and after a picture with constant QP. The next picture then starts with the
-  QP `qp`, limited to `set_qp_min` and `set_qp_max`, and the controller corrects it from row to row.
+- The controller starts anew by itself after a reset and after a picture with constant QP. The next picture then starts with
+  the QP `qp`, limited to `set_qp_min` and `set_qp_max`, and the controller corrects it from row to row.
 - The rate can stay below the target. When a scene is simple, the QP reaches `set_qp_min` and the pictures need fewer bytes
   than planned. No filler data are written.
 - The rate can exceed the target. When the QP is at `set_qp_max`, the encoder cannot save more. `st_rows_at_max` and
   `st_overflow` count this. The encoder never leaves out a picture by itself: leave out source pictures when the channel
   cannot take them.
-- The virtual buffer is no guarantee for the buffer of a decoder. The stream carries no buffer model.
-- For Level 3.1 keep the bit rate at 14 Mbit/s or less and `set_buf` at 1,750,000 or less.
+- `set_buf` controls the encoder's virtual buffer. The decoder has its own buffer. The stream carries no buffer model.
+  Check the Level 3.1 limits for VCL data and total picture size in section 1 separately.
 
 ## 7. Reference memory
 
@@ -515,8 +624,8 @@ own `picture_done` to that of the following picture; after that the encoder may 
 1. Reads return in the order of their commands. Writes complete in the order of theirs. Reads and writes are independent
    of each other.
 2. A write is complete when every read accepted later returns the new bytes. Give `mem_wresp_valid`, or the AXI
-   response, only then and exactly once per write. `mem_wresp_valid` can come in the clock that takes the last beat of the data,
-   but not before. For the AXI response the rules of AXI4 apply.
+   response, only then and exactly once per write. `mem_wresp_valid` can come in the clock that takes the last beat of the
+   data, but not before. For the AXI response the rules of AXI4 apply.
 3. A byte whose strobe is 0 must not change. Many writes are partial, and an address can be written again with
    other strobes.
 4. Any latency and any pause are allowed. They cost time, not correctness.
@@ -548,14 +657,14 @@ responses at a time, and 16 more can queue in the encoder before it pauses.
 
 | Quantity | Value | Condition |
 |---|---:|---|
-| LUTs | 18,648 | 1 |
-| of these LUT RAM | 1,837 | 1 |
-| Flip-flops | 18,076 | 1 |
+| LUTs | 18,697 | 1 |
+| of these LUT RAM | 1,839 | 1 |
+| Flip-flops | 18,253 | 1 |
 | Block RAM tiles of 36 Kbit | 54.5 | 1 |
 | DSP blocks | 4 | 1 |
-| Setup and hold slack at 100 MHz | +0.229 ns, +0.051 ns | 1 |
-| With the AXI4 port, in addition | 328 LUTs, 161 flip-flops | 2 |
-| Setup and hold slack with the AXI4 port | +0.440 ns, +0.016 ns | 2 |
+| Setup and hold slack at 100 MHz | +0.383 ns, +0.012 ns | 1 |
+| With the AXI4 port, in addition | 370 LUTs, 199 flip-flops | 2 |
+| Setup and hold slack with the AXI4 port | +0.439 ns, +0.023 ns | 2 |
 | Slowest picture | 2,433,401 clocks | 3 |
 | Mean of the pictures | 2,404,854 clocks | 3 |
 | First IDR picture | 2,055,226 clocks | 3 |
@@ -573,6 +682,9 @@ The number of clocks depends on the content, on the memory and on the pauses of 
 picture, a lower QP and a slower memory raise it. There is no proven upper limit. Measure your own material with
 `picture_cycles`.
 
+With the package bench (`lat` = 20, `stall` = 0), the slowest picture of the sequence in note 3 took 2,428,857
+clocks in both runs. One used slices of 5 rows, refresh of 3 rows and dropping. The other disabled all three.
+
 The slack is that of one build. Many paths of the encoder end close to 10 ns on this speed grade, and builds of the same
 function have differed by some tenths of a nanosecond. The tools stop improving when the slack is zero, so ask for a little
 more than you need while they place and route, as `syn/build.tcl` does with `margin`. If your design does not reach 100 MHz,
@@ -580,10 +692,10 @@ a slower `clk` is possible as long as your slowest picture still fits into the t
 
 ## 9. Reference model
 
-`model/` is the same encoder as a Python package. For the same pictures, types, numbers and settings it gives exactly the
-bytes of the hardware and the same reconstruction. It takes the picture sizes of section 3 and refuses values and sequences that
-section 4 does not allow. It needs Python 3.10 or later and NumPy. It is slow: about ten seconds for a picture of 1280x720 on a
-laptop.
+`model/` implements the encoder in Python. For the same pictures, types, numbers and settings it gives the same
+bytes and reconstruction as the hardware. It checks picture sizes and numbering. The caller must keep R constant
+during a refresh cycle. The model needs Python 3.10 or later and NumPy. A 1280x720 picture takes about ten seconds
+on a laptop.
 
 ### Command line
 
@@ -595,11 +707,12 @@ h264-model --size 1280x720 --bitrate 4M --fps 30 --idr-period 10 in.yuv out.264
 
 Without the installation, `python3 -m h264_model` in the directory `model` is the same command.
 
-`in.yuv` has the planes Y, Cb, Cr of every picture (I420) without gaps. `rec.yuv` has the reconstruction in the same form: the
-expected content of the memory banks. The command counts `idr_pic_id` 0, 1, 2 and so on, modulo 16. With `--bitrate` it uses the
-settings of section 6 and prints them, for a clock of 100 MHz or that of `--clk`; a rate such as `--fps 30000/1001` is allowed.
-`--idr-period 0` gives one IDR picture at the start and no other; `N` of section 6 is then the number of pictures.
-`h264-model --help` lists all options.
+`in.yuv` has the planes Y, Cb, Cr of every picture (I420) without gaps. `rec.yuv` has the reconstruction in the same
+form: the expected content of the memory banks. The command counts `idr_pic_id` 0, 1, 2 and so on, modulo 16. With
+`--bitrate` it uses the settings of section 6 and prints them, for a clock of 100 MHz or that of `--clk`; a rate such
+as `--fps 30000/1001` is allowed. `--idr-period 0` gives one initial IDR. Without refresh the command uses the clip
+length for `N` in section 6. With refresh it uses the targets for no planned end. The default period is 10 without
+refresh and 0 with refresh. `h264-model --help` lists all options.
 
 ### In Python
 
@@ -617,8 +730,8 @@ result.pictures[1]         # the bytes of the second picture
 result.reconstruction[1]   # its reconstruction: Y, Cb, Cr
 ```
 
-`encode_pictures` takes one request per picture with the values of the ports, for everything that the regular sequence does not
-cover: other picture types, changes of the bit rate, left-out pictures.
+`encode_pictures` takes one request per picture with the values of the ports, for everything that the regular sequence does
+not cover: other picture types, changes of the bit rate, left-out pictures.
 
 ```python
 from dataclasses import replace
@@ -629,16 +742,18 @@ requests[2] = replace(requests[2], frame_gap=2, rate=rate_settings(150_000, fps=
 result = encode_pictures(frames, requests)
 ```
 
-A request has the fields `frame_is_p`, `frame_num`, `idr_pic_id`, `qp`, `rate` (`None`: constant QP), `frame_gap` and `rc_reset`;
-section 4 describes the ports of the same names. The model takes a new `qp` and `rc_reset` only with an IDR picture; the
-hardware takes `rc_reset` with a P picture, too. For a sequence with one IDR picture and no planned end, call `rate_settings`
-with `idr_period` = 0: `set_p_target` is then `set_mean`, and `set_idr_target` four times as much.
+A request has the fields `frame_is_p`, `frame_num`, `idr_pic_id`, `qp`, `rate` (`None`: constant QP), `frame_gap`,
+`rc_reset`, `slice_rows`, `refresh_rows` and `drop`; section 4 describes the ports of the same names, the last three with
+`frame_` in front. The model takes a new `qp` and `rc_reset` only with an IDR picture; the hardware takes `rc_reset` with a P
+picture, too. For a sequence with one IDR picture and no planned end, call `rate_settings` with `idr_period` = 0:
+`set_p_target` is then `set_mean`, and `set_idr_target` four times as much.
 
 ### Where a decision is made
 
 | File in `model/h264_model/` | Content |
 |---|---|
 | `sequence.py`, `picture.py` | pictures one after the other; the macroblocks of one picture |
+| `rows.py` | where slices begin, and the refreshed band |
 | `intra_decision.py`, `intra_prediction.py` | choice of the intra modes; the predictions of the standard |
 | `motion_search.py`, `motion_vectors.py` | search for the motion vector; the predicted vectors |
 | `mode_decision.py` | inter or intra, and when a macroblock is skipped |
@@ -653,20 +768,21 @@ with `idr_period` = 0: `set_p_target` is then `set_mean`, and `set_idr_target` f
 
 1. Run the simulation of this package first: `make -C sim`. It shows that your tools take the source code.
    `sim/tb_h264_enc_720p.sv` is also an example for every handshake.
-2. The bytes of the stream do not depend on time. Latency, pauses and clock frequencies change when a byte comes, never its
-   value. So for the same pictures, types, numbers and settings your design must produce exactly the stream of the reference
-   model.
+2. The bytes of the stream do not depend on time. Latency, pauses and clock frequencies change when a byte comes, never
+   its value. So for the same pictures, types, numbers and settings your design must produce exactly the stream of the
+   reference model.
 3. In a simulation of your design, use the parameters `W_MBS` = 8 and `H_MBS` = 5, send the six pictures of
    `sim/vectors/cqp_128x80.yuv` with QP 30, make pictures 0 and 3 IDR pictures with `idr_pic_id` 0 and 1, and compare with
-   `sim/vectors/cqp_128x80.264`. `sim/make_vectors.py` shows how to make vectors of your own.
-4. Do not switch off the assertions of the simulator, and do not define `SYNTHESIS`, which leaves most of them out. The source
-   code has checks that stop the simulation when the memory breaks certain rules, for example with an answer that was not asked
-   for.
+   `sim/vectors/cqp_128x80.264`. The other two vectors change settings between pictures; their `.txt` files have the values.
+   `sim/make_vectors.py` shows how to make vectors of your own.
+4. Do not switch off the assertions of the simulator, and do not define `SYNTHESIS`, which leaves most of them out. The
+   source code has checks that stop the simulation when the memory breaks certain rules, for example with an answer
+   that was not asked for.
 5. Test what this package does not test for your design: the resets, a stream sink that pauses for longer than a picture, a
    source that pauses, and a memory under load from others.
 6. In hardware, store `fault_vec` and `axi_fault`, count the pulses of `picture_done` and the transfers with `m_tlast`
-   (`m_tvalid`, `m_tready` and `m_tlast` high), and watch `picture_cycles`. A decoder must take the stream without an error
-   message.
+   (`m_tvalid`, `m_tready` and `m_tlast` high), and watch `picture_cycles`. A decoder must take the stream without an
+   error message.
 
 Simulators: this release has been simulated with Verilator 5.054 and with Vivado's simulator 2025.2.1 (`sim/xsim.sh`).
 Icarus Verilog 13.0 does not take the source code.
@@ -674,6 +790,69 @@ Icarus Verilog 13.0 does not take the source code.
 If you change the source code and use Vivado's simulator: when one pass of a `for` loop assigns the same element twice with
 `<=`, version 2025.2.1 keeps the first value. The language, Verilator and Vivado's synthesis keep the last one. Write such
 assignments with `if` and `else`.
+
+### Tests of single modules
+
+Run `make -C sim modules` from the repository root with Verilator 5.036 or later, Python 3.10 or later, NumPy,
+pytest 7 or later and cocotb 2.0.1 or later. The cocotb runner finds `verilator` on `PATH`. The Makefile variable
+`VERILATOR` selects the simulator for the other builds. Use `PYTHON` for the interpreter and `JOBS` for compiler processes.
+You can also run `python3 -m pytest sim/modules` or give one file, for example
+`python3 -m pytest sim/modules/test_bit_writer.py`. Each test builds its own top in `sim/build/modules/<module>`.
+Use `make -C sim clean` to remove the builds.
+
+| Module | Comparison |
+|---|---|
+| `bit_chunker` | Slices of a binary string, including the clock of the last write |
+| `bit_writer` | Bytes and zero padding from the model's `BitWriter` |
+| `expgolomb_ue`, `expgolomb_se` | Code and length from `BitWriter.ue` and `BitWriter.se` for all 16-bit inputs |
+| `coeff_token_lut`, `total_zeros_lut`, `run_before_lut` | All entries and missing codes in `cavlc_tables` |
+| `cavlc_block_gen` | Blocks from `cavlc.write_block` with overlapping input and output |
+| `cavlc_merge64` | Concatenated input bits split into bytes and a final partial write |
+| `mb_entropy_coder` | Data from `macroblock_syntax.Slice`, first-row counts, skip runs, header and residual lengths |
+| `sps_rom`, `pps_rom` | Payloads from `parameter_sets` for three picture sizes and all initial QPs |
+| `slice_header_writer` | IDR and P bits from `slice_header.slice_header`, addresses, filter settings and timing |
+| `slice_rows` | Row flags, refresh cycles and recovery counts from `rows.PictureRows` at heights of 3, 45 and 68 rows |
+| `nal_packetizer` | Escaped payload and input consumption from `bitstream.nal` |
+| `mb_field_ser` | Macroblock header from `macroblock_syntax.Slice` and skip run from `BitWriter` |
+| `xform_rc` | Row data from `transform`, rounding, tags and early notice |
+| `quant_lanes` | All QPs and scaling operations from `quantisation` |
+| `qlevel_bank` | Two Python memories with lane masks, handoffs and ownership checks |
+| `resid_stream` | Level addresses, masked inter luma and pixels from `macroblock`, `transform` and `quantisation` |
+| `ring_builder` | Neighbour samples from `Edges.surround` and the model's ring positions |
+| `eval_lanes` with `eval_engine` | `intra_decision.choose` for modes and SAD, `selected4` for rebuilt rows |
+| `intra_predictor` | Luma and chroma rows from `intra_prediction.Edges` under backpressure |
+| `row_context` | Three Python memories with synchronous reads before writes |
+| `mv_context_pipe` | `predictors` for search, coding and skip with random slice starts and delayed decisions |
+| `subpel_filters` | Whole and half samples from `interpolation.half_planes` and the four write schedules |
+| `subpel_chroma` | Both planes at all 64 fractions from `interpolation.chroma_block` |
+| `subpel_cost` | Three winners from `search` and `mvd_bits` with vector limits, ties and late weights |
+| `subpel_sad_array` | NumPy differences for coarse, full, half and quarter passes with synchronous source reads |
+| `subpel_sorter` | Ranked offsets from `motion_search._finalists` with tied costs and varying batch spacing |
+| `subpel_rotator` | All 48 shifts, tags and zero fill against byte slices |
+| `subpel_window` | Selected bytes, extra coarse samples and tags from a Python memory |
+| `subpel_src` | Luma copies, simultaneous row reads, slot validity and cancellation |
+| `subpel_planes` with `subpel_filters` | Half and quarter neighbours and final words from `Reference.block` |
+| `subpel_pred_store` | Luma and chroma block order from `scan` and reads during writes |
+| `inter_pred_store` | Both slots of a synchronous memory replayed under backpressure |
+| `p16_subpel_search` with `subpel_ctrl` and `subpel_fetch` | `search` with and without limits, SAD and 96 words |
+| `deblock_edge_pipe` | Luma and chroma lines from `deblocking._filter` for all strengths and QPs |
+| `deblock_stream` with `deblock_engine` and `deblock_filter_ctrl` | All `deblock` samples with optional top filtering |
+| `ring_ram` | Bank boundaries, held reads and simultaneous reads and writes |
+| `reg_slice2` | Two-word queue through stalls and simultaneous transfers |
+| `axi_async_fifo` | Word order and two-edge visibility at four clock ratios |
+| `bs_out_axis` | Access unit bytes and last flags, delayed completion, hold threshold and faults |
+| `mem_burst_arbiter` | Round-robin grants and ordered read and write returns for three clients |
+| `mem_burst_axi4` | Two clocks, AXI attributes, masked writes, readback, response errors and random delays |
+| `mb_row_gate` | Two-block lookahead and row releases for I and P pictures |
+| `vid_in_strip_buffer` | Planar samples across circular wraps, row availability and invalid transfers |
+| `recon_writer` | Byte addresses and strobes against planar pictures, bank changes after all responses |
+| `ref_window_cache` | Memory bursts, wrapped search windows, row readiness and retained margins |
+| `rate_ctrl` with `rate_ctrl_segram` | Row and slice QPs and buffer statistics from `rate_control.RateController` |
+| `mb_source_stream` | Raster addresses, grants, concurrent reads and release of four source slots |
+| `ref_mb_source_stream` | Grants, `PictureRows` flags, refresh cycles, candidates, SAD and prediction reads |
+
+The residual test connects the transform and quantiser to the stream through their unpacked arrays.
+The evaluation test drives the lanes through the engine so that both preview and reconstruction use the ring builder.
 
 ## 11. Faults and what to do
 
@@ -688,14 +867,16 @@ assignments with `if` and `else`.
 | 6 | deblocking filter: wrong order or number of samples, or a motion vector outside the range of the search |
 | 7 | reserved, always 0 |
 
-From outside, a wrong video source sets bit 0: a lost or an extra beat, or a wrong picture size. The first beat with a missing or
-an unexpected marker sets it. A source that stops in the middle of a picture sets no bit. Everything else in the table is a check
-of the encoder on itself, and stayed 0 in every simulation of this release. Bits 4 to 6 can go low again, bits 0 to 3 stay high
-until reset; so store the bits outside. After any fault reset the encoder and the memory side, and start with an IDR picture.
+From outside, a wrong video source sets bit 0: a lost or an extra beat, or a wrong picture size. The first beat with a
+missing or an unexpected marker sets it. A source that stops in the middle of a picture sets no bit. Everything else in
+the table is a check of the encoder on itself, and stayed 0 in every simulation of this release. Bits 4 to 6 can go low
+again, bits 0 to 3 stay high until reset; so store the bits outside. After any fault reset the encoder and the memory
+side, and start with an IDR picture.
 
-Errors of the memory set none of these bits. `h264_enc_720p_axi4` reports wrong responses and IDs with `axi_fault` (section 4).
-In a simulation, an answer that was not asked for or a wrong `mem_rlast` stops the run with a message. In hardware such an error
-can damage pictures, make the encoder wait for ever, or stay unnoticed. Use a time limit on `picture_done`.
+Errors of the memory set none of these bits. `h264_enc_720p_axi4` reports wrong responses and IDs with `axi_fault`
+(section 4). In a simulation, an answer that was not asked for or a wrong `mem_rlast` stops the run with a message. In
+hardware such an error can damage pictures, make the encoder wait for ever, or stay unnoticed. Use a time limit on
+`picture_done`.
 
 | Observation | Possible cause |
 |---|---|

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Filter reconstructed intra, P16x16 and skip macroblocks for the reference picture.
+// Set recon_unfiltered_top with recon_mb_done to bypass filtering of the upper boundary.
 // Two slots let the tail fill one macroblock while the filter processes the other.
 // Vertical edges precede horizontal edges. Right and bottom samples wait for neighbouring
 // macroblocks, so final writes carry coordinates and can outlast the slot that held them.
@@ -43,6 +44,7 @@ module deblock_engine #(
     input  wire [MB_Y_W-1:0]       recon_mb_y,
     input  wire [5:0]              recon_effective_qpy,
     input  wire                    recon_inter,
+    input  wire                    recon_unfiltered_top,
     input  wire signed [15:0]      recon_mv_l0_x,
     input  wire signed [15:0]      recon_mv_l0_y,
     input  wire [15:0]             recon_luma_nz_4x4,
@@ -70,7 +72,7 @@ module deblock_engine #(
     wire [MB_X_W-1:0] work_mb_x;
     wire [MB_Y_W-1:0] work_mb_y;
     wire [5:0] work_effective_qpy;
-    wire work_inter;
+    wire work_inter, work_unfiltered_top;
     wire signed [15:0] work_mv_l0_x;
     wire signed [15:0] work_mv_l0_y;
     wire [15:0] work_luma_nz_4x4;
@@ -109,14 +111,14 @@ module deblock_engine #(
         .recon_row(recon_row), .recon_mb_done(recon_mb_done),
         .recon_mb_x(recon_mb_x), .recon_mb_y(recon_mb_y),
         .recon_effective_qpy(recon_effective_qpy),
-        .recon_inter(recon_inter),
+        .recon_inter(recon_inter), .recon_unfiltered_top(recon_unfiltered_top),
         .recon_mv_l0_x(recon_mv_l0_x),
         .recon_mv_l0_y(recon_mv_l0_y),
         .recon_luma_nz_4x4(recon_luma_nz_4x4),
         .work_valid(work_valid), .work_release(work_release),
         .work_mb_x(work_mb_x), .work_mb_y(work_mb_y),
         .work_effective_qpy(work_effective_qpy),
-        .work_inter(work_inter),
+        .work_inter(work_inter), .work_unfiltered_top(work_unfiltered_top),
         .work_mv_l0_x(work_mv_l0_x), .work_mv_l0_y(work_mv_l0_y),
         .work_luma_nz_4x4(work_luma_nz_4x4),
         .work_rd_en(work_rd_en), .work_rd_plane(work_rd_plane),
@@ -144,7 +146,7 @@ module deblock_engine #(
         .work_valid(work_valid), .work_release(work_release),
         .work_mb_x(work_mb_x), .work_mb_y(work_mb_y),
         .work_effective_qpy(work_effective_qpy),
-        .work_inter(work_inter),
+        .work_inter(work_inter), .work_unfiltered_top(work_unfiltered_top),
         .work_mv_l0_x(work_mv_l0_x), .work_mv_l0_y(work_mv_l0_y),
         .work_luma_nz_4x4(work_luma_nz_4x4),
         .work_rd_en(work_rd_en), .work_rd_plane(work_rd_plane),

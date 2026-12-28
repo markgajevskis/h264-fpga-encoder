@@ -16,6 +16,7 @@ import numpy as np
 
 from .intra_decision import Planes
 from .rate_control import RateSettings
+from .rows import check_rows
 from .sequence import PictureRequest, SequenceResult, check_size, encode_pictures
 
 Frequency = int | float | Fraction
@@ -56,8 +57,8 @@ def rate_settings(
     rounds to the even number of cycles. The host assigns four P budgets to
     each IDR and five mean intervals to the buffer. Set idr_period to zero
     for an unending sequence with a steady P target equal to the mean.
-    With idr_period zero, encode_sequence and the command line pass the
-    number of pictures instead.
+    Without refresh, encode_sequence and the command line use the clip
+    length for the rate budget when the IDR period is zero.
     """
     idr_period = _period(idr_period)
     _limits(qp_min, qp_max)
@@ -76,11 +77,24 @@ def rate_settings(
     return RateSettings(mean, p, 4 * p, 5 * mean, qp_min, qp_max)
 
 
+def _schedule(idr_period: int | None, refresh_rows: int) -> int:
+    if idr_period is None:
+        return 0 if refresh_rows else 10
+    return _period(idr_period)
+
+
 def picture_requests(
-    count: int, qp: int = 30, idr_period: int = 10, rate: RateSettings | None = None
+    count: int,
+    qp: int = 30,
+    idr_period: int | None = None,
+    rate: RateSettings | None = None,
+    slice_rows: int = 0,
+    refresh_rows: int = 0,
+    drop: bool = False,
 ) -> list[PictureRequest]:
-    """Schedule an initial IDR and wrap both four-bit counters at 16."""
-    idr_period = _period(idr_period)
+    """Schedule an IDR every ten pictures by default, or just once with refresh."""
+    check_rows(slice_rows, refresh_rows)
+    idr_period = _schedule(idr_period, refresh_rows)
     if not isinstance(count, Integral) or count < 1:
         raise ValueError("count must be a positive integer")
     count = int(count)
@@ -91,54 +105,76 @@ def picture_requests(
         raise ValueError("rate must be RateSettings or None")
     period = idr_period or count
     return [
-        PictureRequest(i % period != 0, i % period % 16, i // period % 16, qp, rate) for i in range(count)
+        PictureRequest(
+            i % period != 0,
+            i % period % 16,
+            i // period % 16,
+            qp,
+            rate,
+            slice_rows=int(slice_rows),
+            refresh_rows=int(refresh_rows),
+            drop=drop,
+        )
+        for i in range(count)
     ]
 
 
 def encode_sequence(
     frames: Iterable[Planes],
     qp: int = 30,
-    idr_period: int = 10,
+    idr_period: int | None = None,
     bitrate: int | None = None,
     fps: Frequency = 30,
     clock_hz: Frequency = 100_000_000,
     qp_min: int = 20,
     qp_max: int = 44,
+    slice_rows: int = 0,
+    refresh_rows: int = 0,
+    drop: bool = False,
 ) -> SequenceResult:
     """Encode Y, Cb, Cr frames at constant QP or a target bitrate in bit/s.
 
     Each plane is a 2-D uint8 array. Luma dimensions are multiples of 16.
-    With idr_period zero the clip has one initial IDR, so rate_settings
-    uses the number of pictures as the period, as on the command line.
-    Pass zero directly to rate_settings for an unending sequence.
+    Both row counts are in macroblock rows. Zero disables each feature.
+    Set drop to remove sparse unit levels from inter luma.
+    The default IDR period is ten, or zero with refresh. Zero schedules
+    one IDR and budgets for a continuous stream with refresh or for the
+    clip length without it.
     """
     if not isinstance(frames, Iterable):
         raise ValueError("frames must be an iterable of Y, Cb, Cr pictures")
     if not isinstance(frames, Sized):
         frames = list(frames)
-    requests = video_requests(len(frames), qp, idr_period, bitrate, fps, clock_hz, qp_min, qp_max)
+    requests = video_requests(
+        len(frames), qp, idr_period, bitrate, fps, clock_hz, qp_min, qp_max, slice_rows, refresh_rows, drop
+    )
     return encode_pictures(frames, requests)
 
 
 def video_requests(
     count: int,
     qp: int,
-    idr_period: int,
+    idr_period: int | None,
     bitrate: int | None,
     fps: Frequency,
     clock_hz: Frequency,
     qp_min: int,
     qp_max: int,
+    slice_rows: int = 0,
+    refresh_rows: int = 0,
+    drop: bool = False,
 ) -> list[PictureRequest]:
     """Apply the same video settings to the command line and Python inputs."""
     if not isinstance(qp, Integral) or not 10 <= qp <= 51:
         raise ValueError("qp must be an integer from 10 to 51")
-    _period(idr_period)
+    check_rows(slice_rows, refresh_rows)
+    idr_period = _schedule(idr_period, refresh_rows)
     _limits(qp_min, qp_max)
     rate = None
     if bitrate is not None:
-        rate = rate_settings(bitrate, fps, idr_period or count, clock_hz, qp_min, qp_max)
-    return picture_requests(count, qp, idr_period, rate)
+        period = idr_period if refresh_rows else idr_period or count
+        rate = rate_settings(bitrate, fps, period, clock_hz, qp_min, qp_max)
+    return picture_requests(count, qp, idr_period, rate, slice_rows, refresh_rows, drop)
 
 
 class RawVideo:

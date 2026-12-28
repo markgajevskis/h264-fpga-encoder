@@ -8,7 +8,7 @@
 // Four lanes per direction compare the eight neighbours in parallel. The final pass
 // writes one four-sample word per clock for luma and up to one for chroma.
 //
-// Pulse start with target coordinates while idle, outside frame_start and the following clock.
+// Pulse start with limit_mv and coordinates while idle, outside frame_start and the following clock.
 // With the source buffered, the first cache request follows start by four clocks. Otherwise
 // the search waits for the source copy. Relative to that request the search captures the
 // predictor at +2 and the first valid lambda at or after +8. With no waits done pulses at +656.
@@ -29,6 +29,7 @@ module p16_subpel_search #(
     input  wire                    frame_start,
     // The target identifies one macroblock. Only done makes its result usable.
     input  wire                    start,
+    input  wire                    limit_mv,
     input  wire [MB_X_W-1:0]       target_mb_x,
     input  wire [MB_Y_W-1:0]       target_mb_y,
     output logic                   busy,
@@ -227,7 +228,13 @@ module p16_subpel_search #(
         .list_final, .fin_dx, .fin_dy
     );
 
+    // Keep the row limit until the source copy lets the cost pipeline start.
+    logic limit_mv_q;
+    always_ff @(posedge clk)
+        if (start) limit_mv_q <= limit_mv;
+
     subpel_cost u_cost (
+        .limit_mv(limit_mv_q),
         .clk, .rst, .mb_start(cost_mb_start),
         .mvp_arm, .mvp_x, .mvp_y,
         .lambda_arm, .lambda_valid(mv_lambda_valid), .mb_lambda(mv_lambda),

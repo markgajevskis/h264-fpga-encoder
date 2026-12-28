@@ -1,7 +1,7 @@
 // Copyright 2026 Mark Gajevskis
 // SPDX-License-Identifier: Apache-2.0
 
-// The tail converts source and prediction rows into quantised levels and reconstructed samples.
+// The residual pipeline converts source and prediction rows into quantised levels and reconstructed samples.
 // Pulse mb_start while idle. Reset this sequencer, xform_rc and quant_lanes together. Tags select
 // the next operation one clock before each result so the shared units need no arbitration.
 //
@@ -12,6 +12,8 @@
 // Other blocks make separate forward and inverse passes, starting a block every eight clocks.
 // Between passes, transform and scale the DC values of I16 luma and both chroma planes separately.
 // The inverse pass reads levels, restores DC and adds the inverse residual to the saved prediction.
+// For P16x16, hold drop_luma stable during the inverse pass. Each bit replaces the levels
+// of one 8x8 quadrant with zeros in coding order. The level bank retains the forward results.
 // A first level read at v gives reconstructed rows at v+12 through v+15.
 // Only I4x4 prediction requests and admission to reconstruction can wait. Without waits,
 // the earliest next mb_start is 408 clocks later for P16x16, 426 for I16 and 633 for I4x4.
@@ -28,6 +30,7 @@ module resid_stream
     input  wire  [1:0]  mb_class,        // 0 I16, 1 I4x4 (INXN below), 2 P16x16
     input  wire  [5:0]  qp_y,
     input  wire  [5:0]  qp_c,
+    input  wire  [3:0]  drop_luma,
 
     // Hold i4_req and fwd_blk until acceptance. fwd_req follows three clocks later.
     output logic        i4_req,
@@ -414,7 +417,7 @@ module resid_stream
     // ---- Quantiser input ----
     // The schedule selects one source per clock from the transform, I4x4 feedback and level memory.
     // Undo the chroma lane rotation on reads and zero the unused DC position.
-    localparam logic [1:0] LS_UNIT = 2'd0, LS_FB = 2'd1, LS_READ = 2'd2;
+    localparam logic [1:0] LS_UNIT = 2'd0, LS_FB = 2'd1, LS_READ = 2'd2, LS_ZERO = 2'd3;
     logic       li_valid_q, li_iquant_q, li_dcmode_q, li_zero0_q;
     logic [1:0] li_src_q, li_dciq_q, li_rot_q;
     logic [5:0] li_qp_q;
@@ -472,7 +475,7 @@ module resid_stream
             li_tag_q <= {LK_IQ, lp_blk, lp_row};
             for (int l = 0; l < 4; l++) li_cls_q[l] <= pos_cls(lp_row, l[1:0]);
         end else begin
-            li_src_q   <= LS_READ;
+            li_src_q   <= (cls_q == CLS_P16 && !step_q[4] && drop_luma[step_q[3:2]]) ? LS_ZERO : LS_READ;
             li_qp_q    <= step_q[4] ? qpc_q : qpy_q;
             li_tag_q   <= {LK_IQ, step_q, tick_q[1:0]};
             li_zero0_q <= step_q[4] && (tick_q[1:0] == 2'd0);
@@ -495,7 +498,8 @@ module resid_stream
             unique case (li_src_q)
                 LS_UNIT: l_in[l] = u_row[l];
                 LS_FB:   l_in[l] = l_dout[l];
-                default: l_in[l] = {{2{ql_rdata[s][15]}}, ql_rdata[s]};
+                LS_READ: l_in[l] = {{2{ql_rdata[s][15]}}, ql_rdata[s]};
+                default: l_in[l] = 18'sd0;
             endcase
         end
         if (li_zero0_q) l_in[0] = 18'sd0;

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // h264_enc_720p_axi4 encodes 8-bit 4:2:0 video using an AXI4 master for reference pictures.
-// Version 1.0.0
+// Version 1.1.0
+//
+// Each request sets slice spacing, refresh rows and whether to drop sparse inter luma levels.
 //
 // h264_enc_720p runs on clk. Each of the five AXI channels crosses to or from axi_clk through
 // its own 32-entry asynchronous FIFO in mem_burst_axi4. The clocks can be unrelated.
@@ -42,6 +44,9 @@ module h264_enc_720p_axi4 #(
     input  wire               frame_start,
     output wire               frame_ready,
     input  wire               frame_is_p,
+    input  wire [9:0]         frame_slice_rows,     // Macroblock rows per slice, zero for no regular cuts.
+    input  wire [9:0]         frame_refresh_rows,   // Intra rows per P picture, zero to stop the cycle.
+    input  wire               frame_drop,           // Drop sparse unit levels in inter luma.
     input  wire [3:0]         frame_num,
     input  wire [3:0]         idr_pic_id,
     input  wire [5:0]         qp,
@@ -163,6 +168,7 @@ module h264_enc_720p_axi4 #(
         .clk(clk), .rst(enc_rst),
         .frame_start(frame_start), .frame_ready(core_frame_ready),
         .frame_is_p(frame_is_p), .frame_num(frame_num), .idr_pic_id(idr_pic_id), .qp(qp),
+        .frame_slice_rows(frame_slice_rows), .frame_refresh_rows(frame_refresh_rows), .frame_drop(frame_drop),
         .frame_gap(frame_gap), .set_cbr(set_cbr), .set_mean(set_mean),
         .set_p_target(set_p_target), .set_idr_target(set_idr_target), .set_buf(set_buf),
         .set_qp_min(set_qp_min), .set_qp_max(set_qp_max),

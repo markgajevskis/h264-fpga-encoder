@@ -3,25 +3,28 @@
 
 // This engine chooses how to code each macroblock and reconstructs its samples for deblocking.
 //
-// Pulse frame_start with the slice QP and keep frame_is_p stable for the picture. The front
-// requests macroblocks in raster order. Supply the QP, slot numbers and motion data together
-// on src_req && src_valid. Both memories return four samples one clock after the address,
-// first sample in bits 7:0. Keep each granted slot intact until its own release pulse.
+// Pulse frame_start with the slice QP and hold frame_is_p and frame_drop for the picture.
+// The mode decision stage requests macroblocks in raster order. Present src_flags one clock before acceptance and
+// through the grant. The first row of each slice has no top prediction or coding neighbours.
+// Supply the QP, slot numbers and motion data together on src_req && src_valid.
+// Both memories return four samples one clock after the address, first sample in bits 7:0.
+// Keep each granted slot intact until its own release pulse.
 //
-// The front reads the row above in 22 steps of two clocks. Then it takes 48 load beats for I16
+// The mode decision stage reads the row above in 22 steps of two clocks. Then it takes 48 load beats for I16
 // and chroma and 76 for the I4x4 preview. It compares the sum of all 16 preview SADs with the
 // best I16 SAD, including mode penalties. A candidate takes one more clock to compare the winning
 // intra cost with P16x16.
 //
-// The idle tail adopts a decision when the deblocking filter permits it. The front can then
-// work on the next macroblock. The tail has first use of the source port and rebuilds I4x4
-// predictions from reconstructed neighbours. Each residual block request takes four rows in
-// the next four clocks. A P16x16 macroblock becomes a skip after its residual pass, when no
-// level is left and its vector equals the inferred skip vector.
+// When idle, the reconstruction stage accepts a mode decision as soon as the deblocking filter permits it.
+// The decision stage can then work on the next macroblock. Reconstruction has priority on the source port
+// and rebuilds I4x4 predictions from reconstructed neighbours. Supply four rows in the four clocks after each
+// residual block request. With frame_drop, the reconstruction stage removes sparse unit levels from P16x16
+// luma before reconstruction and coding. A P16x16 macroblock becomes a skip when no level
+// is left and its vector equals the inferred skip vector.
 //
-// Each macroblock produces 96 rows of four samples. I4x4 needs recon_ready at adoption, I16 and
-// P16x16 at the end of chroma DC processing. From that point keep it high through the last row.
-// Ten clocks of context writes precede recon_mb_done. The tail can then wait for the coder
+// Each macroblock produces 96 rows of four samples. Assert recon_ready when reconstruction accepts an I4x4
+// decision or when chroma DC processing ends for I16 and P16x16. Keep it high through the last row.
+// Ten clocks of context writes precede recon_mb_done. Reconstruction can then wait for the coder
 // without delaying deblocking. Sample the coding fields on the one-clock handoff pulse. Release
 // the level bank before asserting handoff_ready for another macroblock, including after a skip.
 
@@ -47,6 +50,7 @@ module mb_engine #(
     input  logic                  rst,
     input  logic                  frame_start,
     input  logic                  frame_is_p,
+    input  logic                  frame_drop,
     input  logic [5:0]            frame_qp,
     // requested_qp, 0..51, sets the cost weights and the quantiser of the next macroblock. Below 10
     // a level can be too large for its CAVLC code.
@@ -71,6 +75,7 @@ module mb_engine #(
     // High with a candidate for P16x16, low for an intra macroblock. Must be low in I pictures.
     // The vector is in quarter samples, within +/-67 horizontally and +/-19 vertically. In a P
     // picture every macroblock comes with a predictor slot, also one without a candidate.
+    input  slice_rows_pkg::row_flags_t src_flags,
     input  logic                  src_candidate,
     input  logic signed [15:0]    src_mv_l0_x_qpel,
     input  logic signed [15:0]    src_mv_l0_y_qpel,
@@ -118,6 +123,8 @@ module mb_engine #(
     output logic [16*4-1:0]       inxn_pred_spec,
     output logic [3:0]            cbp_luma_4bits,
 
+    // The row flags that came with the grant.
+    output slice_rows_pkg::row_flags_t mb_flags,
     // Signed QP change modulo 52, zero when the bit stream omits this field.
     output logic signed [6:0]     mb_qp_delta,
 
@@ -214,6 +221,7 @@ module mb_engine #(
     logic signed [15:0] f_mv_x_q, f_mv_y_q, f_mvd_x_q, f_mvd_y_q;
     logic [1:0] f_slot_q;
     logic       f_pred_slot_q;
+    slice_rows_pkg::row_flags_t f_flags_q;
     logic       f_top_av_q, f_top_right_av_q, f_left_av_q;
     logic [7:0] f_corner_y_q;
     logic [7:0] f_ncm_top_byte_q [2];
@@ -569,7 +577,7 @@ module mb_engine #(
         .src_mv_y(src_mv_l0_y_qpel),
         .accept(ctx_store_c),
         .mb_x(f_mb_x_q),
-        .mb_has_top(f_mb_y_q != '0),
+        .mb_has_top(!src_flags.slice_start),
         .inter(ctx_inter_c),
         .inter_mv_x(f_mv_x_q),
         .inter_mv_y(f_mv_y_q),
@@ -931,6 +939,59 @@ module mb_engine #(
             for (int lane = 0; lane < 4; lane++)
                 if (q_dout[lane] != 18'sd0)
                     quant_tc_inc = quant_tc_inc + 3'd1;
+        end
+    end
+
+    // ---- Sparse inter luma ----
+    // Reuse one counter for each group of four consecutive 4x4 blocks. Register the
+    // magnitude tests at the lanes. Count through three and hold at four or more.
+    logic [3:0] large_lane_q;
+    logic [2:0] row_count_q, quad_count_q;
+    logic row_valid_q, last_block_q, last_quad_q, quad_done_q, finish_q;
+    logic quad_large_q, kept_q, keep_mb_q, apply_q;
+    logic [3:0] sparse_q, drop_luma_q;
+
+    wire drop_row = frame_drop && mb_is_p16_q && rs_level && !rs_level_blk[4] && rs_kind == 3'd0;
+    wire keep_quad = quad_large_q || (quad_count_q >= 3'd2);
+
+    always_ff @(posedge clk) begin
+        for (int l = 0; l < 4; l++)
+            large_lane_q[l] <= (q_dout[l] > 18'sd1) || (q_dout[l] < -18'sd1);
+        row_count_q <= quant_tc_inc;
+        last_block_q <= rs_level_blk[1:0] == 2'd3;
+        last_quad_q <= rs_level_blk[3:2] == 2'd3;
+
+        if (rst || frame_start || mb_decided) begin
+            row_valid_q <= 1'b0;
+            quad_done_q <= 1'b0;
+            finish_q <= 1'b0;
+            apply_q <= 1'b0;
+            quad_count_q <= 3'd0;
+            quad_large_q <= 1'b0;
+            kept_q <= 1'b0;
+            keep_mb_q <= 1'b0;
+            sparse_q <= 4'd0;
+            drop_luma_q <= 4'd0;
+        end else begin
+            row_valid_q <= drop_row;
+            apply_q <= finish_q;
+            if (apply_q)
+                drop_luma_q <= keep_mb_q ? sparse_q : 4'hf;
+            // Each block ends with a gap. Finish the quadrant after its last row.
+            quad_done_q <= row_valid_q && last_block_q && !drop_row;
+            finish_q <= row_valid_q && last_block_q && last_quad_q && !drop_row;
+            if (row_valid_q) begin
+                if (!quad_count_q[2])
+                    quad_count_q <= quad_count_q + row_count_q;
+                quad_large_q <= quad_large_q || (|large_lane_q);
+            end else if (quad_done_q) begin
+                quad_count_q <= 3'd0;
+                quad_large_q <= 1'b0;
+                sparse_q <= {!keep_quad, sparse_q[3:1]};
+                // Two surviving quadrants without large levels have at least four levels.
+                kept_q <= kept_q || keep_quad;
+                keep_mb_q <= keep_mb_q || quad_large_q || quad_count_q[2] || (kept_q && keep_quad);
+            end
         end
     end
 
@@ -1372,7 +1433,7 @@ module mb_engine #(
         {pred_px[3], pred_px[2], pred_px[1], pred_px[0]};
     resid_stream u_loop (
         .clk, .rst(flush), .mb_start(rs_start), .mb_class(rs_i4 ? 2'd1 : rs_i16 ? 2'd0 : 2'd2),
-        .qp_y(requested_qp_q), .qp_c(chroma_qp_from_luma(requested_qp_q)),
+        .qp_y(requested_qp_q), .qp_c(chroma_qp_from_luma(requested_qp_q)), .drop_luma(drop_luma_q),
         .i4_req(rs_i4_req), .eval_regen_accepted(eval_regen_accepted),
         .fwd_req(rs_req), .fwd_blk(rs_blk), .row_valid(rs_take),
         .src_row(src_rd_data),
@@ -1474,6 +1535,7 @@ module mb_engine #(
             mb_idx <= '0;
             mb_x <= '0;
             mb_y <= '0;
+            mb_flags <= '0;
             i16_mode_q <= 2'd0;
             chroma_mode_q <= 2'd0;
             tail_blk_age_q <= 6'd0;
@@ -1537,11 +1599,16 @@ module mb_engine #(
                 if (mb_decided) begin
                     for (i = 0; i < 27; i = i + 1)
                         tc_q[i] <= 5'd0;
+                end else if (rs_level) begin
+                    tc_q[quant_tc_index] <= tc_q[quant_tc_index] + {2'b00, quant_tc_inc};
+                end else begin
+                    // Clear in the gaps during chroma, before reconstruction and handoff.
+                    for (i = 0; i < 16; i = i + 1)
+                        if (drop_luma_q[i / 4])
+                            tc_q[1 + i] <= 5'd0;
                 end
                 if (rs_i4 && eval_regen_accepted)
                     i4_pred_mode_q[i4_cur_blk] <= i4_pred_c;
-                if (rs_level)
-                    tc_q[quant_tc_index] <= tc_q[quant_tc_index] + {2'b00, quant_tc_inc};
                 // One clock after the last row, save right-edge modes for the next macroblock.
                 if (rs_last_q) begin
                     recon_ncm_field_q <= 4'd0;
@@ -1593,6 +1660,7 @@ module mb_engine #(
                             mb_idx <= f_mb_idx_q;
                             mb_x <= f_mb_x_q;
                             mb_y <= f_mb_y_q;
+                            mb_flags <= f_flags_q;
                             // The first column has no left neighbour.
                             if (f_mb_x_q == '0)
                                 for (i = 0; i < 4; i = i + 1)
@@ -1684,6 +1752,7 @@ module mb_engine #(
             f_mvd_y_q <= 16'sd0;
             f_slot_q <= 2'd0;
             f_pred_slot_q <= 1'b0;
+            f_flags_q <= '0;
             f_top_av_q <= 1'b0;
             f_top_right_av_q <= 1'b0;
             f_left_av_q <= 1'b0;
@@ -1727,6 +1796,7 @@ module mb_engine #(
 
                 F_SRC_WAIT: begin
                     if (source_accept_c) begin
+                        f_flags_q <= src_flags;
                         f_requested_qp_q <= requested_qp;
                         // Compare with the inferred skip vector before writing the motion context.
                         f_mv_is_skip_q <= source_cand_c &&
@@ -1743,14 +1813,14 @@ module mb_engine #(
                         f_pred_slot_q <= src_pred_slot;
                         if (frame_is_p && !source_cand_c)
                             f_pred_release_pending_q <= 1'b1;
-                        f_top_av_q <= (f_mb_y_q != '0);
-                        f_top_right_av_q <= (f_mb_y_q != '0) &&
+                        f_top_av_q <= !src_flags.slice_start;
+                        f_top_right_av_q <= !src_flags.slice_start &&
                                             (int'(f_mb_x_q) + 1 < W_MBS);
                         f_left_av_q <= (f_mb_x_q != '0);
                         // Preserve the corner before refilling the top row.
-                        f_corner_y_q <= ((f_mb_y_q != '0) && (f_mb_x_q != '0))
+                        f_corner_y_q <= (!src_flags.slice_start && (f_mb_x_q != '0))
                                         ? f_top_y_q[15] : 8'd0;
-                        // Counts stay zero in the first strip.
+                        // Counts stay zero on the first row of a slice.
                         f_top_tc_q <= '0;
                         edge_step_q <= 5'd0;
                         f_state_q <= F_EDGE_ISSUE;
@@ -1785,7 +1855,7 @@ module mb_engine #(
                             f_ncm_top_byte_q[edge_step_q[0]] <= row_ncm_rdata;
                         5'd14, 5'd15, 5'd16, 5'd17,
                         5'd18, 5'd19, 5'd20, 5'd21:
-                            if (f_mb_y_q != '0)
+                            if (f_top_av_q)
                                 f_top_tc_q[(int'($unsigned(edge_step_q)) - 14) * 5
                                            +: 5] <= row_ncm_rdata[4:0];
                         default: ;

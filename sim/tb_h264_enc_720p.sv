@@ -17,8 +17,8 @@
 //   +lat=<n>            wait clocks of the memory, 0 or more (20): an answer comes
 //                       n + 1 clocks after its command and data at the earliest
 //   +stall=<n>          pauses, 0 to 90 (25): n percent of the single clocks and
-//                       n / 8 percent of the blocks of 64 clocks, chosen apart
-//                       for every channel. With AXI4 = 0 a command waits when
+//                       n / 8 percent of the blocks of 64 clocks, chosen independently
+//                       for each channel. With AXI4 = 0 a command waits when
 //                       one of the two address channels pauses
 //   +seed=<n>           seed of the pauses (1)
 //   +timeout=<n>        clocks after which the test fails (by picture size)
@@ -29,8 +29,8 @@
 //                       the vector starts again (0: no second reset)
 //   +reset_len=<n>      length of the second reset in clocks of its own clock (10),
 //                       at least 2, with AXI4 = 1 at least 1
-//   +reset_by_rst       AXI4 = 1: that reset is rst (axi_rst). Either one must
-//                       reset both sides
+//   +reset_by_rst       AXI4 = 1: use rst for the second reset. The default is axi_rst.
+//                       Either input must reset both sides.
 //   +verbose            one line per picture
 //   +drop_strobe=<n>    seeded fault: the memory loses one byte of write n (from 0)
 //   +slverr=<n>         seeded fault: read burst n (from 0) is answered with
@@ -40,7 +40,8 @@
 //   .txt       numbers in text form. First: width height pictures qp. Then for
 //              each picture: is_p frame_num idr_pic_id frame_gap set_cbr set_mean
 //              set_p_target set_idr_target set_buf set_qp_min set_qp_max, and
-//              the length of the picture in the stream in bytes
+//              the length of the picture in the stream in bytes. Append slice_rows
+//              and refresh_rows, then optionally frame_drop. Omitted values default to zero.
 //   .yuv       input, planar 4:2:0, 8 bit: Y, Cb, Cr of each picture
 //   .264       expected stream
 //   .rec.yuv   expected reconstruction, same layout as the input
@@ -274,7 +275,7 @@ module tb_h264_enc_720p;
     // The numbers of one picture in the .txt file.
     localparam int IS_P = 0, FRAME_NUM = 1, IDR_PIC_ID = 2, GAP = 3, CBR = 4, MEAN = 5,
                    P_TARGET = 6, IDR_TARGET = 7, BUFFER = 8, QP_MIN = 9, QP_MAX = 10,
-                   BYTES = 11, FIELDS = 12;
+                   BYTES = 11, SLICE_ROWS = 12, REFRESH_ROWS = 13, DROP = 14, FIELDS = 15;
 
     // ------------------------------------------------------------ clocks, reset
     logic clk = 1'b0, axi_clk = 1'b0;
@@ -322,6 +323,8 @@ module tb_h264_enc_720p;
 
     initial begin
         real clk_ns, axi_ns, slow;
+        string extra;
+        int slices, refresh, drop, fields;
         vec = "";
         verbose = $test$plusargs("verbose") != 0;
         reset_by_rst = !AXI4 || $test$plusargs("reset_by_rst") != 0;
@@ -354,9 +357,25 @@ module tb_h264_enc_720p;
         if (width != W || height != H)
             fail($sformatf("the vector is %0dx%0d, the bench is built for %0dx%0d", width, height, W, H));
         if (pictures < 1 || pictures > MAX_PICTURES) fail("unsupported number of pictures");
-        for (int i = 0; i < pictures; i++)
-            for (int j = 0; j < FIELDS; j++)
+        for (int i = 0; i < pictures; i++) begin
+            for (int j = 0; j <= BYTES; j++)
                 if ($fscanf(fd_txt, "%d", pic[i][j]) != 1) fail("the .txt file is too short");
+            fields = 0;
+            if ($fgets(extra, fd_txt) > 0) fields = $sscanf(extra, "%d %d %d", slices, refresh, drop);
+            if (fields == 1) fail("frame_slice_rows without refresh_rows in the .txt file");
+            // Vivado's simulator can change variables for which the line has no value.
+            if (fields < 2) begin
+                slices = 0;
+                refresh = 0;
+            end
+            if (fields < 3) drop = 0;
+            if (slices < 0 || slices > 1023 || refresh < 0 || refresh > 1023)
+                fail("expected two row counts in 0..1023");
+            if (drop < 0 || drop > 1) fail("expected frame_drop in 0..1");
+            pic[i][SLICE_ROWS] = slices;
+            pic[i][REFRESH_ROWS] = refresh;
+            pic[i][DROP] = drop;
+        end
         slow = AXI4 && axi_ns > clk_ns ? axi_ns / clk_ns : 1.0;     // a slower memory clock stretches everything
         if (!$value$plusargs("timeout=%d", timeout))
             timeout = longint'(200_000.0 + real'(reset_at)
@@ -390,6 +409,8 @@ module tb_h264_enc_720p;
     wire          frame_ready;
     logic [3:0]   frame_num, idr_pic_id;
     logic [7:0]   frame_gap;
+    logic [9:0]   frame_slice_rows, frame_refresh_rows;
+    logic         frame_drop;
     logic [23:0]  set_mean, set_p_target, set_idr_target, set_buf;
     logic [5:0]   set_qp_min, set_qp_max;
     wire  [5:0]   qp = 6'(qp_value);
@@ -436,6 +457,7 @@ module tb_h264_enc_720p;
             .clk(clk), .rst(rst), .axi_clk(axi_clk), .axi_rst(axi_rst),
             .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
             .frame_num(frame_num), .idr_pic_id(idr_pic_id), .qp(qp),
+            .frame_slice_rows(frame_slice_rows), .frame_refresh_rows(frame_refresh_rows), .frame_drop(frame_drop),
             .frame_gap(frame_gap), .set_cbr(set_cbr), .set_mean(set_mean),
             .set_p_target(set_p_target), .set_idr_target(set_idr_target), .set_buf(set_buf),
             .set_qp_min(set_qp_min), .set_qp_max(set_qp_max), .rc_reset(1'b0), .st_clear(1'b0),
@@ -494,6 +516,7 @@ module tb_h264_enc_720p;
             .clk(clk), .rst(rst),
             .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
             .frame_num(frame_num), .idr_pic_id(idr_pic_id), .qp(qp),
+            .frame_slice_rows(frame_slice_rows), .frame_refresh_rows(frame_refresh_rows), .frame_drop(frame_drop),
             .frame_gap(frame_gap), .set_cbr(set_cbr), .set_mean(set_mean),
             .set_p_target(set_p_target), .set_idr_target(set_idr_target), .set_buf(set_buf),
             .set_qp_min(set_qp_min), .set_qp_max(set_qp_max), .rc_reset(1'b0), .st_clear(1'b0),
@@ -542,6 +565,7 @@ module tb_h264_enc_720p;
     always @(posedge clk) begin
         if (tb_rst || (frame_start && frame_ready)) begin
             frame_start <= 1'b0;
+            {frame_slice_rows, frame_refresh_rows, frame_drop} <= '1;
             {frame_is_p, set_cbr, frame_num, idr_pic_id, frame_gap} <= '1;
             {set_mean, set_p_target, set_idr_target, set_buf, set_qp_min, set_qp_max} <= '1;
         end
@@ -551,6 +575,9 @@ module tb_h264_enc_720p;
             frame_is_p     <= 1'(pic[c_pic][IS_P]);
             frame_num      <= 4'(pic[c_pic][FRAME_NUM]);
             idr_pic_id     <= 4'(pic[c_pic][IDR_PIC_ID]);
+            frame_slice_rows <= 10'(pic[c_pic][SLICE_ROWS]);
+            frame_refresh_rows <= 10'(pic[c_pic][REFRESH_ROWS]);
+            frame_drop <= pic[c_pic][DROP][0];
             frame_gap      <= 8'(pic[c_pic][GAP]);
             set_cbr        <= 1'(pic[c_pic][CBR]);
             set_mean       <= 24'(pic[c_pic][MEAN]);
@@ -715,7 +742,8 @@ module tb_h264_enc_720p;
                 if (pic[pictures-1][CBR] != 0 && st_pic_bytes !== 24'(pic[pictures-1][BYTES]))
                     fail("st_pic_bytes is wrong");
                 if (!ended) $display(
-                    "TEST PASS %s: %0d pictures, %0d bytes, slowest picture %0d clocks (AXI4 %0d, lat %0d, stall %0d, seed %0d)",
+                    "TEST PASS %s: %0d pictures, %0d bytes, slowest picture %0d clocks (AXI4 %0d, lat %0d, \
+stall %0d, seed %0d)",
                     vec, pictures, o_total, slowest, AXI4, lat, stall, seed);
                 ended = 1'b1;
                 $finish;

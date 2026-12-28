@@ -22,13 +22,15 @@ class Edges:
     beside: bool
 
     @classmethod
-    def read(cls, plane: np.ndarray, left_plane: np.ndarray, x: int, y: int, size: int) -> "Edges":
+    def read(
+        cls, plane: np.ndarray, left_plane: np.ndarray, x: int, y: int, size: int, slice_start: bool = False
+    ) -> "Edges":
         """Select an independent left edge for mode selection or reconstruction."""
         return cls(
             plane[y - 1, x : x + size + 4],
             left_plane[y : y + size, x - 1],
             int(plane[y - 1, x - 1]),
-            y > 0,
+            y > 0 and not slice_start,
             x > 0,
         )
 

@@ -5,9 +5,10 @@
 // A is the left neighbour, B the one above, C above right and D above left. Read the top row
 // two columns ahead so the predictor sees registered neighbours. Use D when C is unavailable.
 // With one reference picture, take the sole inter neighbour if there is just one. Otherwise
-// take the median of each component separately. On the first row use A, zero at the left edge.
+// take the median of each component separately. On the first row of a slice use A, zero at the left edge.
 //
-// Pulse src_accept with the source class, vector, column and top availability. This advances
+// Present mb_has_top at least one clock before src_accept and through acceptance.
+// Pulse src_accept with the source class, vector and column. This advances
 // the tracked position. For an intra macroblock assert accept in the same clock to store it.
 // For a candidate, store only at the later intra or P16x16 decision, with the candidate's
 // column and vector, before accepting the next macroblock.
@@ -42,8 +43,7 @@ module mv_context_pipe #(
     input  wire                  src_candidate,
     input  wire signed [15:0]    src_mv_x,
     input  wire signed [15:0]    src_mv_y,
-    // Store the decision, intra or P16x16 with its vector, at mb_x. The tracked row supplies
-    // top availability.
+    // Store the decision, intra or P16x16 with its vector, at mb_x. Top availability follows the source position.
     input  wire                  accept,
     input  wire [MB_X_W-1:0]     mb_x,
     input  wire                  mb_has_top,
@@ -170,9 +170,8 @@ module mv_context_pipe #(
 
     // q_* describes the next source position. The *_acc signals describe its successor.
     logic [MB_X_W-1:0] q_x_q;
-    logic              q_has_top_q, q_nz_q, q_nr_q;
+    logic              q_nz_q, q_nr_q;
     wire [MB_X_W-1:0]  q_x_acc = (q_x_q == LAST_COL) ? '0 : q_x_q + 1'b1;
-    wire               q_has_top_acc = q_has_top_q || (q_x_q == LAST_COL);
     wire               q_nz_acc = (q_x_q != LAST_COL);
     wire               q_nr_acc = (q_x_q == LAST_COL) || (q_x_q != PENULT_COL);
 
@@ -197,7 +196,7 @@ module mv_context_pipe #(
 
     // Mask B on the first row before saving it as a top-left neighbour.
     mv_entry_t b_cur;
-    assign b_cur = q_has_top_q ? sb_q : '0;
+    assign b_cur = mb_has_top ? sb_q : '0;
     // A candidate advances the position without updating the top-left entry.
     mv_entry_t tl_acc;
     assign tl_acc = !src_candidate ? b_cur : top_left_q;
@@ -216,12 +215,10 @@ module mv_context_pipe #(
     always_ff @(posedge clk) begin
         if (clear) begin
             q_x_q <= '0;
-            q_has_top_q <= 1'b0;
             q_nz_q <= 1'b0;
             q_nr_q <= 1'b1;
         end else if (src_accept) begin
             q_x_q <= q_x_acc;
-            q_has_top_q <= q_has_top_acc;
             q_nz_q <= q_nz_acc;
             q_nr_q <= q_nr_acc;
         end
@@ -319,10 +316,10 @@ module mv_context_pipe #(
             dec_skip_x_q <= 8'sd0;
             dec_skip_y_q <= 6'sd0;
         end else begin
-            dec_mvp_x_q <= pick_x(q_has_top_q ? tp_x : PICK_A, a_mv_x, sb_q.x, cd_q.x);
-            dec_mvp_y_q <= pick_y(q_has_top_q ? tp_y : PICK_A, a_mv_y, sb_q.y, cd_q.y);
-            dec_skip_x_q <= pick_x((q_has_top_q && skip_ok) ? tp_x : PICK_0, a_mv_x, sb_q.x, cd_q.x);
-            dec_skip_y_q <= pick_y((q_has_top_q && skip_ok) ? tp_y : PICK_0, a_mv_y, sb_q.y, cd_q.y);
+            dec_mvp_x_q <= pick_x(mb_has_top ? tp_x : PICK_A, a_mv_x, sb_q.x, cd_q.x);
+            dec_mvp_y_q <= pick_y(mb_has_top ? tp_y : PICK_A, a_mv_y, sb_q.y, cd_q.y);
+            dec_skip_x_q <= pick_x((mb_has_top && skip_ok) ? tp_x : PICK_0, a_mv_x, sb_q.x, cd_q.x);
+            dec_skip_y_q <= pick_y((mb_has_top && skip_ok) ? tp_y : PICK_0, a_mv_y, sb_q.y, cd_q.y);
         end
     end
 
@@ -414,6 +411,8 @@ module mv_context_pipe #(
 
 `ifndef SYNTHESIS
     // Check raster order, acceptance spacing and the column and timing of each store.
+    logic chk_top_q;
+    always_ff @(posedge clk) chk_top_q <= mb_has_top;
     logic chk_live_q = 1'b0;       // after the first rst or frame_start
     logic chk_busy_q;              // an accept or a store in the clock before
     logic [MB_X_W-1:0] chk_last_x_q;   // column of the last source accept
@@ -430,9 +429,9 @@ module mv_context_pipe #(
         end else if (accept)
             chk_open_q <= 1'b0;
         if (chk_live_q && !(rst || frame_start)) begin
-            if (src_accept && ((mb_x != q_x_q) || (mb_has_top != q_has_top_q)))
+            if (src_accept && ((mb_x != q_x_q) || (mb_has_top !== chk_top_q || mb_has_top !== query_has_top)))
                 $fatal(1, "mv_context_pipe: macroblock (%0d, top %0d) accepted, (%0d, top %0d) expected",
-                       mb_x, mb_has_top, q_x_q, q_has_top_q);
+                       mb_x, mb_has_top, q_x_q, chk_top_q);
             if (src_accept && chk_busy_q)
                 $fatal(1, "mv_context_pipe: macroblock accepted in the clock after an accept or a store");
             if (src_accept && ((accept == src_candidate) || (accept && inter)))

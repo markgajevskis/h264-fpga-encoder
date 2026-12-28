@@ -8,6 +8,7 @@
 rtl/core/block_mapping_pkg.sv
 rtl/residual/quant_tables_pkg.sv
 rtl/system/mem_burst_pkg.sv
+rtl/system/slice_rows_pkg.sv
 
 // Entropy coding: CAVLC and Exp-Golomb codes.
 rtl/entropy/bit_chunker.sv
@@ -83,6 +84,7 @@ rtl/system/recon_writer.sv
 rtl/system/ref_window_cache.sv
 rtl/system/reg_slice2.sv
 rtl/system/ring_ram.sv
+rtl/system/slice_rows.sv
 rtl/system/vid_in_strip_buffer.sv
 
 // Top level modules.

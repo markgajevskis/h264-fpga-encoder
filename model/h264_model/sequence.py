@@ -13,6 +13,7 @@ import numpy as np
 from .intra_decision import Planes
 from .picture import encode_picture
 from .rate_control import RateController, RateSettings
+from .rows import PictureRows, check_rows
 
 MIN_WIDTH_MBS = 4
 MAX_WIDTH_MBS = 126
@@ -45,6 +46,9 @@ class PictureRequest:
     rate: RateSettings | None = None
     frame_gap: int = 0
     rc_reset: bool = False
+    slice_rows: int = 0
+    refresh_rows: int = 0
+    drop: bool = False
 
 
 @dataclass
@@ -59,9 +63,9 @@ class SequenceResult:
 def _validate(request: PictureRequest, previous: PictureRequest | None) -> PictureRequest:
     if not all(
         isinstance(flag, (Integral, np.bool_)) and flag in (0, 1)
-        for flag in (request.frame_is_p, request.rc_reset)
+        for flag in (request.frame_is_p, request.rc_reset, request.drop)
     ):
-        raise ValueError("frame_is_p and rc_reset must be boolean inputs")
+        raise ValueError("frame_is_p, rc_reset and drop must be boolean inputs")
     if not isinstance(request.qp, Integral) or not 0 <= request.qp <= 63:
         raise ValueError("qp must be an integer from 0 to 63")
     if request.frame_is_p and previous and previous.qp != request.qp:
@@ -76,6 +80,7 @@ def _validate(request: PictureRequest, previous: PictureRequest | None) -> Pictu
         raise ValueError("idr_pic_id must be an integer from 0 to 15")
     if request.rate is not None and not isinstance(request.rate, RateSettings):
         raise ValueError("rate must be RateSettings or None")
+    check_rows(request.slice_rows, request.refresh_rows)
     return PictureRequest(
         bool(request.frame_is_p),
         int(request.frame_num),
@@ -84,6 +89,9 @@ def _validate(request: PictureRequest, previous: PictureRequest | None) -> Pictu
         request.rate,
         int(request.frame_gap),
         bool(request.rc_reset),
+        int(request.slice_rows),
+        int(request.refresh_rows),
+        bool(request.drop),
     )
 
 
@@ -122,6 +130,7 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
         raise ValueError("frames and requests must be iterables")
     previous = None
     last_idr = None
+    refresh_start = 0
     pictures = []
     reconstruction = []
     reference = None
@@ -146,6 +155,10 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
                 controller.reset()
             controller.leave_out(req.frame_gap)
             slice_qp = controller.start_picture(not req.frame_is_p, req.rate, qp)
+        layout = PictureRows(
+            frame[0].shape[0] // 16, req.slice_rows, req.refresh_rows if req.frame_is_p else 0, refresh_start
+        )
+        refresh_start = layout.next_start
         unit, reference = encode_picture(
             frame,
             reference if req.frame_is_p else None,
@@ -154,6 +167,8 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
             qp,
             slice_qp,
             controller,
+            layout,
+            req.drop,
         )
         if controller:
             controller.end_picture(len(unit))

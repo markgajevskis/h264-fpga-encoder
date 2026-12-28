@@ -40,16 +40,19 @@ class Predictors:
     skip: Vector
 
 
-def predictors(grid: list[list[Vector | None]], x: int, y: int, searched: Vector) -> Predictors:
+def predictors(
+    grid: list[list[Vector | None]], x: int, y: int, searched: Vector, slice_start: bool = False
+) -> Predictors:
     """Use the left search result even if that macroblock finally codes as intra."""
+    above = y > 0 and not slice_start
     left = grid[y][x - 1] if x else None
-    top = grid[y - 1][x] if y else None
+    top = grid[y - 1][x] if above else None
     diagonal = None
-    if y and x + 1 < len(grid[y]):
+    if above and x + 1 < len(grid[y]):
         diagonal = grid[y - 1][x + 1]
-    elif y and x:
+    elif above and x:
         diagonal = grid[y - 1][x - 1]
     coded = predict(left, top, diagonal)
     search = predict(searched, top, diagonal) if x else coded
-    skip = ZERO if not x or not y or left == ZERO or top == ZERO else coded
+    skip = ZERO if not x or not above or left == ZERO or top == ZERO else coded
     return Predictors(coded, search, skip)

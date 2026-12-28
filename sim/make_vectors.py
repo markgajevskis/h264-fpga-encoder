@@ -4,13 +4,14 @@
 
 """Writes the test vectors of tb_h264_enc_720p.sv with the reference model.
 
-    make_vectors.py small      cqp_128x80 and rc_128x80, six pictures each
+    make_vectors.py small      three 128x80 vectors
     make_vectors.py 720p       cqp_1280x720, two pictures (about half a minute)
 
     cqp_128x80      constant QP 30, IDR pictures 0 and 3
     rc_128x80       rate control, IDR pictures 0 and 3; two source pictures are
                     left out before picture 2, and the rate falls from 500 to
                     150 kbit/s there
+    refresh_128x80  rate control, two refresh cycles and sparse inter luma removal
     cqp_1280x720    constant QP 30, an IDR picture and a P picture
 
 Needs Python 3.10 or later and NumPy. The pictures are synthetic and made with
@@ -21,15 +22,17 @@ formats are described in tb_h264_enc_720p.sv.
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import sys
+from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "model"))
 
-from h264_model import PictureRequest, encode_pictures, rate_settings  # noqa: E402
+from h264_model import PictureRequest, encode_pictures, picture_requests, rate_settings  # noqa: E402
+from h264_model.intra_decision import Planes  # noqa: E402
 
 
 def noise(height: int, width: int, seed: int) -> np.ndarray:
@@ -60,7 +63,7 @@ def sample(tex: np.ndarray, y4: np.ndarray, x4: np.ndarray) -> np.ndarray:
 def picture(width: int, height: int, t: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Source picture ``t``: a texture that moves by 1.25 samples to the left and
     0.25 up per picture, a brighter square that moves by 3 to the right and 0.75
-    up over it, a still colour ramp, and a patch that is new in every picture."""
+    up over it, a still colour ramp, and a patch that varies every picture."""
     y, x = np.mgrid[0:height, 0:width]
     back = sample(texture(64, 64, 1), 4 * y + t, 4 * x + 5 * t)
     luma = 60 + back // 2
@@ -79,8 +82,8 @@ def picture(width: int, height: int, t: int) -> tuple[np.ndarray, np.ndarray, np
     cb = np.where(ramp, 70 + (2 * x + 3 * y) * 40 // height, cb)
     cr = np.where(ramp, 200 - (3 * x + y) * 40 // height, cr)
 
-    new = (x >= width - width // 5) & (y < height * 3 // 10)
-    luma = np.where(new, 96 + noise(height, width, 100 + t) // 4, luma)
+    patch = (x >= width - width // 5) & (y < height * 3 // 10)
+    luma = np.where(patch, 96 + noise(height, width, 100 + t) // 4, luma)
 
     def half(p: np.ndarray) -> np.ndarray:
         return (p[::2, ::2] + p[1::2, ::2] + p[::2, 1::2] + p[1::2, 1::2] + 2) >> 2
@@ -88,53 +91,49 @@ def picture(width: int, height: int, t: int) -> tuple[np.ndarray, np.ndarray, np
     return tuple(p.clip(0, 255).astype(np.uint8) for p in (luma, half(cb), half(cr)))
 
 
-def encode(width: int, height: int, qp: int, controls: list, gaps: list, settings: list):
-    """The source pictures and the model's result."""
-    times = np.cumsum([gap + 1 for gap in gaps]) - 1
-    frames = [picture(width, height, int(t)) for t in times]
-    requests = [PictureRequest(is_p, number, idr, qp, rate, gap)
-                for (is_p, number, idr), gap, rate in zip(controls, gaps, settings, strict=True)]
-    return frames, encode_pictures(frames, requests)
-
-
-def write_vector(path: Path, width: int, height: int, qp: int, controls: list, gaps: list,
-                 settings: list) -> None:
-    """Encodes the source pictures and writes the four files of one vector."""
-    frames, result = encode(width, height, qp, controls, gaps, settings)
-    lines = [f"{width} {height} {len(frames)} {qp}"]
-    for (is_p, frame_num, idr_pic_id), gap, s, unit in zip(controls, gaps, settings,
-                                                           result.pictures):
-        cbr = [0] * 7 if s is None else [1, s.mean, s.p_target, s.idr_target,
-                                         s.buf, s.qp_min, s.qp_max]
-        lines.append(" ".join(str(int(v)) for v in
-                              (is_p, frame_num, idr_pic_id, gap, *cbr, len(unit))))
+def write_vector(path: Path, frames: list[Planes], requests: list[PictureRequest]) -> None:
+    """Write the source, controls, stream and reconstruction for one vector."""
+    height, width = frames[0][0].shape
+    result = encode_pictures(frames, requests)
+    lines = [f"{width} {height} {len(frames)} {requests[0].qp}"]
+    for request, unit in zip(requests, result.pictures, strict=True):
+        s = request.rate
+        cbr = [0] * 7 if s is None else [1, s.mean, s.p_target, s.idr_target, s.buf, s.qp_min, s.qp_max]
+        fields = [request.frame_is_p, request.frame_num, request.idr_pic_id, request.frame_gap]
+        fields.extend((*cbr, len(unit)))
+        if request.slice_rows or request.refresh_rows or request.drop:
+            fields.extend((request.slice_rows, request.refresh_rows))
+        if request.drop:
+            fields.append(request.drop)
+        lines.append(" ".join(str(int(v)) for v in fields))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.with_suffix(".txt").write_text("\n".join(lines) + "\n")
     path.with_suffix(".264").write_bytes(result.stream)
     for suffix, pictures in ((".yuv", frames), (".rec.yuv", result.reconstruction)):
         path.with_suffix(suffix).write_bytes(b"".join(p.tobytes() for f in pictures for p in f))
-    print(f"wrote {path}: {len(frames)} pictures {width}x{height}, {len(result.stream)} bytes")
 
 
-def rate(bits: int):
-    """Settings for a bit rate at 30 pictures/s, one IDR picture in three."""
-    return rate_settings(bits, fps=30, idr_period=3)
-
-
-# width, height, qp, controls, gaps, settings
-SIX = [(i % 3 != 0, i % 3, i // 3) for i in range(6)]
-CQP = (128, 80, 30, SIX, [0] * 6, [None] * 6)
-RC = (128, 80, 34, SIX, [0, 0, 2, 0, 0, 0], [rate(500_000)] * 2 + [rate(150_000)] * 4)
-CQP_720P = (1280, 720, 30, SIX[:2], [0] * 2, [None] * 2)
+def generate(path: Path, width: int, height: int, requests: list[PictureRequest]) -> None:
+    times = np.cumsum([r.frame_gap + 1 for r in requests]) - 1
+    write_vector(path, [picture(width, height, int(t)) for t in times], requests)
+    print(f"wrote {path.name} with {len(requests)} pictures")
 
 
 def small(out: Path) -> None:
-    write_vector(out / "cqp_128x80", *CQP)
-    write_vector(out / "rc_128x80", *RC)
+    generate(out / "cqp_128x80", 128, 80, picture_requests(6, 30, 3))
+    rc = picture_requests(6, 34, 3, rate_settings(150_000, idr_period=3))
+    rc[:2] = picture_requests(2, 34, 3, rate_settings(500_000, idr_period=3))
+    rc[2] = replace(rc[2], frame_gap=2)
+    generate(out / "rc_128x80", 128, 80, rc)
+
+    refresh = picture_requests(7, 32, 0, rate_settings(240_000, idr_period=0), refresh_rows=2)
+    for i, rows in enumerate((2, 3, 1, 0, 2, 3, 1)):
+        refresh[i] = replace(refresh[i], slice_rows=rows, drop=i in (1, 3, 4, 6))
+    generate(out / "refresh_128x80", 128, 80, refresh)
 
 
 def full(out: Path) -> None:
-    write_vector(out / "cqp_1280x720", *CQP_720P)
+    generate(out / "cqp_1280x720", 1280, 720, picture_requests(2))
 
 
 def main() -> int:

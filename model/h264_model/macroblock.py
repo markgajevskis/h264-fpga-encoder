@@ -15,6 +15,21 @@ from .quantisation import chroma_qp, quantise, rescale, rescale_dc
 from .scan import LUMA, scan
 from .transform import forward, hadamard, inverse
 
+BLOCK_LIMIT = 1
+MB_LIMIT = 3
+
+
+def drop_luma(levels: np.ndarray) -> None:
+    """Clear sparse inter luma in place. The first two axes index 4x4 blocks in raster order."""
+    quadrants = levels.reshape(2, 2, 2, 2, 4, 4).swapaxes(1, 2)
+    axes = (2, 3, 4, 5)
+    counts = np.count_nonzero(quadrants, axis=axes)
+    large = np.any(np.abs(quadrants) > 1, axis=axes)
+    remove = (counts <= BLOCK_LIMIT) & ~large
+    quadrants[remove] = 0
+    if not large.any() and counts[~remove].sum() <= MB_LIMIT:
+        levels.fill(0)
+
 
 @dataclass
 class Component:
@@ -58,7 +73,7 @@ class Macroblock:
         return cls(luma, cb, cr, intra, mv, pattern, chroma)
 
 
-def _component(src: np.ndarray, pred: np.ndarray, qp: int, intra: bool) -> Component:
+def _component(src: np.ndarray, pred: np.ndarray, qp: int, intra: bool, drop: bool = False) -> Component:
     n = len(src) // 4
     residual = (src - pred).reshape(n, 4, n, 4).swapaxes(1, 2)
     coeff = forward(residual)
@@ -71,6 +86,8 @@ def _component(src: np.ndarray, pred: np.ndarray, qp: int, intra: bool) -> Compo
         dc = scan(dc_levels)[0] if n == 4 else dc_levels.ravel().tolist()
         coeff[:, :, 0, 0] = 0
     levels = quantise(coeff, qp, intra)
+    if drop and n == 4 and not intra:
+        drop_luma(levels)
     scaled = rescale(levels, qp)
     if dc:
         scaled[:, :, 0, 0] = rescale_dc(hadamard(dc_levels), qp)
@@ -109,13 +126,19 @@ def encode_intra(pos: Position, choice: IntraChoice, use4: bool, qp: int) -> Mac
 
 
 def encode_inter(
-    pos: Position, qp: int, mv: Vector, pred: np.ndarray, cb_ref: np.ndarray, cr_ref: np.ndarray
+    pos: Position,
+    qp: int,
+    mv: Vector,
+    pred: np.ndarray,
+    cb_ref: np.ndarray,
+    cr_ref: np.ndarray,
+    drop: bool = False,
 ) -> Macroblock:
     """Encode P16x16 using the caller's luma prediction, which must match mv.
 
     Derive both chroma predictions from the same vector.
     """
-    luma = _component(pos.block(0), pred, qp, False)
+    luma = _component(pos.block(0), pred, qp, False, drop)
     cb, cr = (
         _component(pos.block(i), chroma_block(plane, pos.x * 8, pos.y * 8, mv), chroma_qp(qp), False)
         for i, plane in enumerate((cb_ref, cr_ref), 1)
