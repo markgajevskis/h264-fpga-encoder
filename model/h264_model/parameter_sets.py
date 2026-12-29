@@ -45,7 +45,7 @@ def sps(width_mbs: int, height_mbs: int) -> bytes:
     return nal(7, 3, bw.finish())
 
 
-def pps(qp: int) -> bytes:
+def pps(qp: int, chroma_qp_offset: int = 0) -> bytes:
     """Signal CAVLC, one slice group and explicit deblocking control."""
     bw = BitWriter()
     bw.ue(0)  # pic_parameter_set_id
@@ -57,7 +57,7 @@ def pps(qp: int) -> bytes:
     bw.write_bits(3, 0)  # weighted_pred_flag, weighted_bipred_idc
     bw.se(qp - 26)  # pic_init_qp_minus26
     bw.se(0)  # pic_init_qs_minus26
-    bw.se(0)  # chroma_qp_index_offset
+    bw.se(chroma_qp_offset)  # chroma_qp_index_offset
     bw.write_bits(3, 0b100)  # deblocking_filter_control_present_flag only
     return nal(8, 3, bw.finish())
 

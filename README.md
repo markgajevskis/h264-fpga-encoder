@@ -1,11 +1,11 @@
 # H.264 encoder for FPGAs
 
-A hardware video encoder in SystemVerilog: 1280x720 at 30 pictures/s from one 100 MHz clock, in 18,697 LUTs and 4 DSP blocks
+A hardware video encoder in SystemVerilog: 1280x720 at 30 pictures/s from one 100 MHz clock, in 18,861 LUTs and 4 DSP blocks
 of an Artix-7.
 
 - H.264 Constrained Baseline: IDR and P pictures, motion vectors in quarter samples, intra 4x4 and 16x16, CAVLC,
   deblocking filter.
-- Constant QP, or rate control to a mean bit rate.
+- Constant QP, or rate control to a mean bit rate. One signed QP offset for Cb and Cr.
 - Several slices and dropping of small coefficients per picture. For intra refresh, keep the row count fixed
   until the cycle ends or an IDR arrives.
 - AXI4-Stream for the video and for the stream. An external memory holds two pictures; it is connected through a simple burst
@@ -22,7 +22,7 @@ what has been tested and what has not.
 | | This encoder | CAST H264-E-BPS (1) |
 |---|---|---|
 | Licence | Apache 2.0, with source code | commercial |
-| LUTs | 18,697 | 16K |
+| LUTs | 18,861 | 16K |
 | DSP blocks | 4 | 4 |
 | Block RAMs (2) | 54.5 | 18 |
 | Tool | Vivado 2025.2.1 | not stated |
@@ -32,8 +32,9 @@ what has been tested and what has not.
 | Motion vectors | quarter samples, up to ±16 x ±4 samples before the refinement | quarter samples, -16 to +15.75 |
 | Rate control, deblocking filter, skipped macroblocks | yes | yes |
 | Intra refresh, several slices, coefficient thresholding | yes | yes, partly as options |
-| Separate QP for chroma, interlaced video, several channels | no | yes, partly as options |
-| Board use | one board, without the top level modules | "multiple times production proven" |
+| Separate QP for chroma | one offset for Cb and Cr | yes |
+| Interlaced video, several channels | no | yes, partly as options |
+| Board use | Arty A7-100T with the native module (4) | "multiple times production proven" |
 
 1. See the CAST [product page](https://www.cast-inc.com/compression/avc-hevc-video-compression/h264-e-bps), the
    data sheet for AMD devices and the
@@ -42,7 +43,9 @@ what has been tested and what has not.
    made with. This project has not measured them, and has not compared the picture quality. CAST and H264-E-BPS are names of
    CAST, Inc., which has no connection with this project.
 2. Ours are tiles of 36 Kbit. CAST gives no unit, and 16 instead of 18 in another place of the data sheet.
-3. Ours is the slowest of 20 simulated pictures at QP 30. A lower number allows a slower clock.
+3. Ours is the slowest of 20 simulated pictures at QP 30. CAST does not say how its figure was found. A lower number
+   allows a slower clock.
+4. The board used the burst port of `h264_enc_720p`. The AXI4 module has never run on a board.
 
 ## Contents
 
@@ -72,20 +75,23 @@ must not contain spaces.
 make -C sim
 ```
 
-The test bench runs three 128x80 sequences through each top level module. The first uses constant QP and the second
-uses rate control. The third adds several slices, intra refresh and dropping. On a laptop this takes two to five
-minutes, mostly for C++ compilation. The bench compares every stream byte and every reconstructed sample.
-Look for six lines beginning with `TEST PASS`.
+The test bench runs four 128x80 sequences through each top level module. The first uses constant QP and the second
+uses rate control. The third combines rate control, slices, refresh and dropping. The fourth varies the chroma QP
+offset. On a laptop this takes two to five minutes, mostly for C++ compilation. The bench compares
+every stream byte and every reconstructed sample.
+Look for eight lines beginning with `TEST PASS`.
 
 ```
 building native
-TEST PASS .../vectors/cqp_128x80: 6 pictures, 5307 bytes, slowest picture ... clocks (AXI4 0, lat 20, stall 25, seed 1)
-TEST PASS .../vectors/rc_128x80: 6 pictures, 4577 bytes, slowest picture ... clocks (AXI4 0, lat 20, stall 25, seed 1)
-TEST PASS .../vectors/refresh_128x80: 7 pictures, 8922 bytes, slowest picture ... clocks (AXI4 0, lat 20, stall 25, seed 1)
+TEST PASS .../cqp_128x80: 6 pictures, 5307 bytes, slowest picture ... clocks (AXI4 0, lat 20, stall 25, seed 1)
+TEST PASS .../rc_128x80: 6 pictures, 4577 bytes, slowest picture ... clocks (AXI4 0, lat 20, stall 25, seed 1)
+TEST PASS .../refresh_128x80: 7 pictures, 8922 bytes, slowest picture ... clocks (AXI4 0, lat 20, stall 25, seed 1)
+TEST PASS .../chroma_128x80: 11 pictures, 62263 bytes, slowest picture ... clocks (AXI4 0, lat 20, stall 25, seed 1)
 building axi4
-TEST PASS .../vectors/cqp_128x80: 6 pictures, 5307 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
-TEST PASS .../vectors/rc_128x80: 6 pictures, 4577 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
-TEST PASS .../vectors/refresh_128x80: 7 pictures, 8922 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
+TEST PASS .../cqp_128x80: 6 pictures, 5307 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
+TEST PASS .../rc_128x80: 6 pictures, 4577 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
+TEST PASS .../refresh_128x80: 7 pictures, 8922 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
+TEST PASS .../chroma_128x80: 11 pictures, 62263 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
 ```
 
 `sim/Makefile` describes more targets and the options for memory latency and pauses, for example
@@ -126,8 +132,8 @@ Supply the following.
   2,097,152, so the memory needs 3,479,552 bytes.
 - a receiver for the bytes on `m_*`.
 
-Tie `set_cbr`, the other `set_*` inputs, `frame_slice_rows`, `frame_refresh_rows`, `frame_drop`, `frame_gap`, `rc_reset` and
-`st_clear` to 0 and `qp` to 30 for a first stream with constant QP.
+For a first stream at constant QP, tie `qp` to 30. Tie all `set_*` inputs, `frame_slice_rows`, `frame_refresh_rows`,
+`frame_drop`, `frame_chroma_qp_offset`, `frame_gap`, `rc_reset` and `st_clear` to 0.
 
 ## Licence
 

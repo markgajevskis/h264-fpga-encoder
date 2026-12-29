@@ -8,6 +8,7 @@
 // The p side lies to the left or above. The filtered q side feeds the next edge as its p side.
 // Send completed left and upper strips, then the interior. Save the right and bottom strips
 // until the next macroblock and row respectively, or send them at the picture borders.
+// Hold chroma_qp_offset through frame_done. Map both sides before averaging at a boundary.
 // Pulse frame_start before presenting work. Hold work_valid, the slot and its parameters
 // until work_release. Slot and context reads take one clock. The edge pipeline accepts one line
 // per clock and returns it five clocks later. Output stalls can delay issue and slot release.
@@ -33,6 +34,7 @@ module deblock_filter_ctrl #(
     input  wire                    clk,
     input  wire                    rst,
     input  wire                    frame_start,
+    input  wire signed [4:0]       chroma_qp_offset,
     // The slot supplies a luma non-zero flag per 4x4 block in raster order and one motion vector.
     input  wire                    work_valid,
     output logic                   work_release,
@@ -145,24 +147,6 @@ module deblock_filter_ctrl #(
     endfunction
 
     // ---- Edge thresholds ----
-    // Map luma QP to chroma QP with zero offset. The H.264 mapping is linear below 30.
-    function automatic logic [5:0] qp_chroma_lut(input logic [5:0] qp_y);
-        case (qp_y)
-            6'd30: qp_chroma_lut = 6'd29;  6'd31: qp_chroma_lut = 6'd30;
-            6'd32: qp_chroma_lut = 6'd31;  6'd33: qp_chroma_lut = 6'd32;
-            6'd34: qp_chroma_lut = 6'd32;  6'd35: qp_chroma_lut = 6'd33;
-            6'd36: qp_chroma_lut = 6'd34;  6'd37: qp_chroma_lut = 6'd34;
-            6'd38: qp_chroma_lut = 6'd35;  6'd39: qp_chroma_lut = 6'd35;
-            6'd40: qp_chroma_lut = 6'd36;  6'd41: qp_chroma_lut = 6'd36;
-            6'd42: qp_chroma_lut = 6'd37;  6'd43: qp_chroma_lut = 6'd37;
-            6'd44: qp_chroma_lut = 6'd37;  6'd45: qp_chroma_lut = 6'd38;
-            6'd46: qp_chroma_lut = 6'd38;  6'd47: qp_chroma_lut = 6'd38;
-            6'd48: qp_chroma_lut = 6'd39;  6'd49: qp_chroma_lut = 6'd39;
-            6'd50: qp_chroma_lut = 6'd39;  6'd51: qp_chroma_lut = 6'd39;
-            default: qp_chroma_lut = qp_y;
-        endcase
-    endfunction
-
     // With both filter offsets zero, the edge QP indexes alpha and beta directly.
     function automatic logic [7:0] alpha_lut(input logic [5:0] idx);
         case (idx)
@@ -354,7 +338,7 @@ module deblock_filter_ctrl #(
 
     // Horizontal setup replaces the left boundary parameters only after all vertical results return.
     logic [5:0] qp_y_int_q, qp_y_boundary_q;
-    logic [5:0] qp_c_int_q, qp_c_boundary_q;
+    logic [5:0] qp_c_int_q, qp_c_neighbour_q, qp_c_boundary_q;
     wire edge_setup = state_q == S_V_SETUP || state_q == S_H_SETUP;
     wire edge_h = state_q == S_H_SETUP || state_q == S_H_RUN;
     wire [5:0] neighbour_qp = edge_h ? above_qp_q : left_qp_q;
@@ -1086,18 +1070,18 @@ module deblock_filter_ctrl #(
         end else begin
             frame_done <= fifo_pop && final_frame_last;
 
-            // Map each chroma QP before averaging the two sides.
+            // Map both sides on setup. Average on the first load clock, before any issue.
             mv_y_pending_q <= edge_setup;
             if (edge_setup) begin
                 sum_y = {1'b0, neighbour_qp} + {1'b0, qpy_q} + 7'd1;
-                sum_c = {1'b0, qp_chroma_lut(neighbour_qp)}
-                      + {1'b0, qp_chroma_lut(qpy_q)} + 7'd1;
+                qp_c_neighbour_q <= chroma_qp_pkg::map_qp(neighbour_qp, chroma_qp_offset);
                 qp_y_int_q <= qpy_q;
-                qp_c_int_q <= qp_chroma_lut(qpy_q);
+                qp_c_int_q <= chroma_qp_pkg::map_qp(qpy_q, chroma_qp_offset);
                 qp_y_boundary_q <= sum_y[6:1];
-                qp_c_boundary_q <= sum_c[6:1];
                 boundary_mv_diff_q <= axis_diff;
             end else if (mv_y_pending_q) begin
+                sum_c = {1'b0, qp_c_neighbour_q} + {1'b0, qp_c_int_q} + 7'd1;
+                qp_c_boundary_q <= sum_c[6:1];
                 boundary_mv_diff_q <= boundary_mv_diff_q || axis_diff;
             end
 

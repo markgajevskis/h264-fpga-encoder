@@ -6,6 +6,7 @@
 
 // Packages come before their users.
 rtl/core/block_mapping_pkg.sv
+rtl/core/chroma_qp_pkg.sv
 rtl/residual/quant_tables_pkg.sv
 rtl/system/mem_burst_pkg.sv
 rtl/system/slice_rows_pkg.sv

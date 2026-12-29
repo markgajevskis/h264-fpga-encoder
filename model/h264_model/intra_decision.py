@@ -34,6 +34,7 @@ class Position:
     x: int
     y: int
     row: Row = field(default_factory=Row)
+    chroma_qp_offset: int = 0
 
     def region(self, component: int) -> tuple[slice, slice]:
         """Locate the component in picture coordinates."""

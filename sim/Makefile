@@ -3,7 +3,7 @@
 
 # Simulates the encoder with the self-checking test bench in Verilator 5.
 #
-#   make             the three 128x80 vectors through h264_enc_720p and through
+#   make             the four 128x80 vectors through h264_enc_720p and through
 #                    h264_enc_720p_axi4; a reset interrupts rc_128x80, which then starts again
 #   make test_720p   two 1280x720 pictures through h264_enc_720p; makes the
 #                    vector first (Python 3.10 or later with NumPy)
@@ -67,11 +67,13 @@ native: $(BUILD)/native/$(SIM)
 	$(call run,native,$(HERE)/vectors/cqp_128x80)
 	$(call run,native,$(HERE)/vectors/rc_128x80,+reset_at=50000)
 	$(call run,native,$(HERE)/vectors/refresh_128x80)
+	$(call run,native,$(HERE)/vectors/chroma_128x80)
 
 axi4: $(BUILD)/axi4/$(SIM)
 	$(call run,axi4,$(HERE)/vectors/cqp_128x80)
 	$(call run,axi4,$(HERE)/vectors/rc_128x80,+reset_at=50000)
 	$(call run,axi4,$(HERE)/vectors/refresh_128x80)
+	$(call run,axi4,$(HERE)/vectors/chroma_128x80)
 
 test_720p: $(BUILD)/720p/$(SIM) $(addprefix $(BUILD)/720p/cqp_1280x720,.txt .yuv .264 .rec.yuv)
 	$(call run,720p,$(BUILD)/720p/cqp_1280x720,+verbose)

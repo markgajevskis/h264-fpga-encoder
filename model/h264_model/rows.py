@@ -44,6 +44,10 @@ class PictureRows:
                 )
             )
 
+    def carries_pps(self, is_p: bool) -> bool:
+        """An IDR or the first P picture of a refresh cycle carries a PPS."""
+        return not is_p or self.cycle_length > 0
+
     def slices(self) -> Iterator[range]:
         """An extra boundary leaves the regular spacing anchored at row zero."""
         starts = [y for y, row in enumerate(self.rows) if row.slice_start]

@@ -12,7 +12,7 @@ from .motion_vectors import Vector
 from .quantisation import chroma_qp
 from .rows import Row
 
-# Tables 8-16 and 8-17, indexed by the QP of the edge: both offsets are zero.
+# Tables 8-16 and 8-17, indexed by the QP of the edge: alpha and beta offsets are zero.
 # fmt: off
 _ALPHA = [
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,  # QP 0 to 12
@@ -52,6 +52,7 @@ class FilterData:
     qp: list[list[int]]
     vectors: list[list[Vector | None]]
     counts: list[list[int]]
+    chroma_qp_offset: int = 0
 
 
 def _clip(value: int, limit: int) -> int:
@@ -118,7 +119,8 @@ def _edges(
         other_y = y - int(not edge and horizontal)
         a, b = data.qp[other_y][other_x], data.qp[y][x]
         luma = (a + b + 1) >> 1
-        chroma = (chroma_qp(a) + chroma_qp(b) + 1) >> 1
+        offset = data.chroma_qp_offset
+        chroma = (chroma_qp(a, offset) + chroma_qp(b, offset) + 1) >> 1
         for segment in range(4):
             col = 4 * x + (segment if horizontal else edge)
             row = 4 * y + (edge if horizontal else segment)

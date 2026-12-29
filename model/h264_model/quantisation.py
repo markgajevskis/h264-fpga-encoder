@@ -25,9 +25,15 @@ _V: dict[int, tuple[int, int, int]] = {
 _CHROMA_QP = (29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39)
 
 
-def chroma_qp(qp: int) -> int:
-    """Map luma QP with zero chroma offset."""
-    return qp if qp < 30 else _CHROMA_QP[qp - 30]
+def limit_chroma_qp_offset(qp: int, offset: int) -> int:
+    """Keep chroma QP at least 4 for Baseline level coding. The input QP is already limited."""
+    return min(12, max(-12, 4 - qp, offset))
+
+
+def chroma_qp(qp: int, offset: int = 0) -> int:
+    """Clip the index before applying table 8-15 (clause 8.5.8)."""
+    index = min(51, max(0, qp + offset))
+    return index if index < 30 else _CHROMA_QP[index - 30]
 
 
 def _matrix(values: tuple[int, int, int]) -> np.ndarray:

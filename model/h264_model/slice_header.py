@@ -14,7 +14,7 @@ def slice_header(
     first_mb: int = 0,
     unfiltered_top: bool = False,
 ) -> BitWriter:
-    """Start an I or P slice with deblocking enabled and both offsets zero."""
+    """Start an I or P slice with deblocking enabled and alpha and beta offsets zero."""
     bw = BitWriter()
     bw.ue(first_mb)  # first_mb_in_slice
     bw.ue(5 if is_p else 7)  # slice_type, the same for the whole picture

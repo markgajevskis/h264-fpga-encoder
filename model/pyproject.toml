@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "h264-model"
-version = "1.1.0"
+version = "1.2.0"
 description = "Bit-exact reference model of an H.264 encoder core for FPGAs"
 authors = [{ name = "Mark Gajevskis" }]
 license = "Apache-2.0"

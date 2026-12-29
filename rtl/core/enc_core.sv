@@ -10,6 +10,9 @@
 // while the engine continues. Row flags travel with each macroblock from search to handoff.
 // Set src_flags.slice_start at least one clock before the grant of the row's first macroblock.
 //
+// Each picture with a PPS sets the chroma QP offset, limited to -12..12 and to at least 4 - qp, so that QPc is at
+// least 4. With a negative offset keep requested_qp at 4 - offset or above too, at any qp.
+// Hold it through all following pictures without a PPS.
 // frame_drop enables removal of sparse unit levels in inter luma before reconstruction.
 // For each raster position, supply the slot numbers, QP and coding data on src_req && src_valid.
 // Both read ports return four samples one clock after the address, first sample in bits 7:0.
@@ -49,6 +52,7 @@ module enc_core #(
     input  wire                    frame_start,
     input  wire                    frame_is_p,
     input  wire                    frame_drop,
+    input  wire signed [4:0]       frame_chroma_qp_offset,
     input  wire                    cycle_start,
     input  wire [4:0]              recovery_count,
     input  wire [3:0]              frame_num,
@@ -136,6 +140,11 @@ module enc_core #(
     state_t state_q, state_d;
     logic [1:0] sc_idx_q;
     logic [3:0] drain_q;
+    // qp is in 10..51. For 10..15 the lower bound is 4 - qp.
+    wire signed [4:0] offset_min = qp < 6'd16 ? 5'sd4 - $signed({1'b0, qp[3:0]}) : -5'sd12;
+    wire signed [4:0] limited_offset = frame_chroma_qp_offset < offset_min ? offset_min :
+                                      frame_chroma_qp_offset > 5'sd12 ? 5'sd12 : frame_chroma_qp_offset;
+    logic signed [4:0] chroma_qp_offset_q;
     logic [5:0] qp_q;
     logic [5:0] slice_qp_q;
     logic signed [6:0] slice_qp_delta_q;
@@ -224,6 +233,7 @@ module enc_core #(
     mb_engine #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_mb_engine (
         .clk(clk), .rst(sub_rst), .frame_start(engine_frame_start),
         .frame_is_p(frame_is_p_q), .frame_drop(frame_drop_q),
+        .chroma_qp_offset(chroma_qp_offset_q),
         .frame_qp(slice_qp_q),
         .requested_qp(requested_qp),
         .src_req(engine_src_req),
@@ -284,6 +294,7 @@ module enc_core #(
     wire deblock_frame_done_i;
 
     deblock_engine #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_deblock (
+        .chroma_qp_offset(chroma_qp_offset_q),
         .clk(clk), .rst(sub_rst), .frame_start(engine_frame_start),
         .recon_valid(engine_recon_valid),
         .recon_ready(engine_recon_ready),
@@ -392,7 +403,7 @@ module enc_core #(
         .done(sps_done), .wr_valid(sps_wr_valid),
         .wr_data(sps_wr_data));
     pps_rom u_pps (.clk(clk), .rst(sub_rst), .start(pps_start),
-        .qp(qp_q), .done(pps_done),
+        .qp(qp_q), .chroma_qp_offset(chroma_qp_offset_q), .done(pps_done),
         .wr_valid(pps_wr_valid), .wr_data(pps_wr_data));
     slice_header_writer u_sh (.clk(clk), .rst(sub_rst), .start(sh_start),
         .frame_is_p(frame_is_p_q), .frame_num(frame_num_q),
@@ -556,6 +567,7 @@ module enc_core #(
             state_q <= S_IDLE;
             sc_idx_q <= 2'd0;
             drain_q <= 4'd0;
+            chroma_qp_offset_q <= 5'sd0;
             qp_q <= 6'd28;
             slice_qp_q <= 6'd28;
             slice_qp_delta_q <= 7'sd0;
@@ -572,6 +584,8 @@ module enc_core #(
                 recovery_count_q <= recovery_count;
                 first_mb_q <= '0;
                 slice_unfiltered_q <= 1'b0;
+                if (!frame_is_p || cycle_start)
+                    chroma_qp_offset_q <= limited_offset;
                 qp_q <= qp;
                 slice_qp_q <= slice_qp_sum_c[5:0];
                 slice_qp_delta_q <= slice_qp_delta;

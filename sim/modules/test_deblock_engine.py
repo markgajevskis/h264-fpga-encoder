@@ -17,6 +17,7 @@ def test_deblock_engine() -> None:
     run(
         __file__,
         "block_mapping_pkg",
+        "chroma_qp_pkg",
         "deblock_stream",
         "deblock_filter_ctrl",
         "deblock_edge_pipe",
@@ -25,7 +26,7 @@ def test_deblock_engine() -> None:
     )
 
 
-def picture(rng: Random, rows: list[Row]) -> tuple[list, dict]:
+def picture(rng: Random, rows: list[Row], offset: int) -> tuple[list, dict]:
     samples = np.random.default_rng(rng.getrandbits(32))
     planes = tuple(samples.integers(118, 138, size=(s * H, s * W)) for s in (16, 8, 8))
     planes[0][0, :2] = [0, 255]
@@ -64,7 +65,7 @@ def picture(rng: Random, rows: list[Row]) -> tuple[list, dict]:
                     "recon_luma_nz_4x4": pack(nz.ravel(), 1),
                 }
             )
-    deblock(planes, FilterData(qp, vectors, counts.tolist()), rows)
+    deblock(planes, FilterData(qp, vectors, counts.tolist(), offset), rows)
     expected = {(i, x, y): v for i, p in enumerate(planes) for (y, x), v in np.ndenumerate(p)}
     return inputs, expected
 
@@ -73,13 +74,15 @@ def picture(rng: Random, rows: list[Row]) -> tuple[list, dict]:
 async def filtered_picture(dut: object) -> None:
     rng = Random(87)
     await start(dut)
-    for index, bypass in enumerate(((), (), (1,), (1, 2), (0,), (2,), ())):
+    cases = [(rows, 0) for rows in ((), (), (1,), (1, 2), (0,), (2,), ())]
+    cases.extend(((2,), offset) for offset in range(-12, 13) if offset)
+    for index, (bypass, offset) in enumerate(cases):
         abort = index == 0
         rows = [Row(unfiltered_top=y in bypass) for y in range(H)]
-        drive(dut, frame_start=1, recon_valid=0, recon_mb_done=0)
+        drive(dut, frame_start=1, chroma_qp_offset=offset, recon_valid=0, recon_mb_done=0)
         await tick(dut)
         drive(dut, frame_start=0)
-        inputs, expected = picture(rng, rows)
+        inputs, expected = picture(rng, rows, offset)
         held = None
         waiting = False
         pos = 0

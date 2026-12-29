@@ -7,6 +7,7 @@
 // Vertical edges precede horizontal edges. Right and bottom samples wait for neighbouring
 // macroblocks, so final writes carry coordinates and can outlast the slot that held them.
 //
+// Hold chroma_qp_offset through frame_done. Map both sides before averaging at a boundary.
 // Pulse frame_start before the first macroblock. Send 96 rows per macroblock in raster
 // macroblock order, at most one row per clock. Pulse recon_mb_done with the filter parameters
 // after the last row transfers. Output stalls can delay slot reuse. Wait for frame_done,
@@ -32,6 +33,7 @@ module deblock_engine #(
     input  wire                    clk,
     input  wire                    rst,
     input  wire                    frame_start,
+    input  wire signed [4:0]       chroma_qp_offset,
     // Transfer rows 0..3 together for each of the 24 tags. The first sample is in bits 31..24.
     input  wire                    recon_valid,
     output wire                    recon_ready,
@@ -142,6 +144,7 @@ module deblock_engine #(
     // ---- Filtering ----
     // The controller reserves output space before issuing edges that produce final samples.
     deblock_filter_ctrl #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_ctrl (
+        .chroma_qp_offset(chroma_qp_offset),
         .clk(clk), .rst(rst), .frame_start(frame_start),
         .work_valid(work_valid), .work_release(work_release),
         .work_mb_x(work_mb_x), .work_mb_y(work_mb_y),

@@ -56,6 +56,9 @@ def main(argv: list[str] | None = None) -> int:
         "--qp", type=int, default=30, help="constant or initial QP from 10 to 51 (default 30)"
     )
     parser.add_argument(
+        "--chroma-qp-offset", type=int, default=0, help="Cb and Cr QP offset from -12 to 12 (default 0)"
+    )
+    parser.add_argument(
         "--idr-period",
         type=int,
         help="IDR spacing, 0 for one IDR (default 10, or 0 with refresh)",
@@ -98,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
             args.slice_rows,
             args.refresh_rows,
             args.drop,
+            args.chroma_qp_offset,
         )
         result = encode_pictures(_progress(frames), requests)
         args.output.parent.mkdir(parents=True, exist_ok=True)

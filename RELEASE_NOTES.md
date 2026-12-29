@@ -1,5 +1,69 @@
 # Release notes
 
+## 1.2.0 (2026-12-29)
+
+Both top level modules take a signed 5-bit input, `frame_chroma_qp_offset`. It sets one QP offset for Cb and Cr.
+A negative value can preserve more colour detail. A positive value can save bits. The encoder applies the offset on
+an IDR picture or at the start of a refresh cycle and ignores it on other pictures. Section 5 of `USER_GUIDE.md`
+gives the limits and examples.
+
+The model accepts `--chroma-qp-offset` on the command line and `chroma_qp_offset` in Python. A fourth test vector,
+`chroma_128x80`, changes the offset on IDR pictures and at the start of a refresh cycle, has it limited at QP 10 and
+filters edges between rows with different QPs. The bench and the scripts around it now refuse malformed vectors and runs
+that check nothing.
+
+**To move from 1.1.0**, connect `frame_chroma_qp_offset` or tie it to 0 for the behaviour of 1.1.0. Connect ports by name:
+the port stands before `frame_drop`. A source list of your own needs `rtl/core/chroma_qp_pkg.sv`, at the place it has in
+`filelist.f`. Change `qp` at least one clock before the next `frame_start`. This holds for 1.1.0 too, but its guide did not
+say so. The model defaults to 0.
+
+### Tested
+
+For complete encoder runs in simulation we compared the stream and reconstruction with the reference model. FFmpeg
+decoded every intact stream without errors and gave the samples of the model.
+
+- **Against 1.1.0.** In 14 runs at 128x80 with `frame_chroma_qp_offset` = 0 we compared all outputs at every rising clock
+  edge by digest. All digests and edge counts matched. Runs covered 187,000 to 789,000 edges, counting both clocks on
+  AXI4. We varied latency and pauses and reset each module mid-picture in two of its seven runs.
+- **Random sequences.** We ran 1,200 sequences with 5,135 pictures through `h264_enc_720p`, one at 64x1024 and the
+  others at six sizes from 64x48 to 160x128. We varied the offset, slices, refresh, dropping, QP, rate settings and
+  omitted pictures at random. Some sequences change `qp` and the offset together at an IDR picture.
+- **QP and offset.** We ran 144 pairs of `qp` and offset with saturated colours, including values that the encoder limits.
+- **The four package vectors.** Both top level modules passed in Verilator 5.054 (`make -C sim`) and Vivado's simulator
+  2025.2.1 (`sim/xsim.sh`), with the same slowest picture in each corresponding run. In Verilator we also tried earliest
+  memory answers after 1, 2, 21 and 301 clocks, each with `stall` = 0, 25 and 80.
+- **Netlist.** The four package vectors ran through the synthesised netlist of `h264_enc_720p` at 128x80 in Vivado's
+  simulator, with the slowest pictures of the source code.
+- **Resets.** As for 1.1.0, we applied one-clock resets at 14 points per module during and after the headers of a P
+  picture and near the end of output, and repeated the unequal-clock resets of 1.0.0, all with offset 0. We also applied
+  resets of two clocks inside a PPS that carries an offset and while a picture with another offset waits.
+- **Picture sizes.** At the nine sizes grouped in section 3 of `USER_GUIDE.md` besides 128x80 and 1280x720, we ran four
+  pictures with one row per slice, one row of refresh, dropping and an offset, and three with these functions off.
+- **1280x720.** We ran ten settings of two natural clips through `h264_enc_720p`: QP 10, 22 and 30 and rate control for
+  4 Mbit/s, offsets -12, -6, 0 and 12, two of them with slices, refresh and dropping. Section 8 of `USER_GUIDE.md` gives
+  the largest number of clocks.
+- **Lost slices.** We removed one or two P slices from four model streams with offset 0, in five patterns each. FFmpeg can
+  report corruption. It continued decoding and every sample matched again after the next complete refresh cycle.
+- **Single modules.** The 56 tests (`make -C sim modules`) passed.
+- **On a board.** Our 1280x720 camera design on an Arty A7-100T ran `h264_enc_720p`. We made two recordings of colour bars,
+  one with constant QP and offset -6 and one with a target of 4 Mbit/s and offset 4. In each the first 60 pictures equal the
+  model byte for byte. Two camera recordings of 60 seconds ran at a mean of 4.0 Mbit/s, one with offset -3 and one with
+  offset 0. The board coded all 1,799 pictures of each, and FFmpeg decoded the recordings without errors.
+
+### Not tested
+
+- `h264_enc_720p_axi4` has not run on a board.
+- We decoded only with FFmpeg and did not use a conformance checker. The encoder does not enforce the limit of 3200 bits
+  per macroblock, and a negative offset makes a macroblock over this limit possible at higher QPs. Section 1 of
+  `USER_GUIDE.md` gives examples.
+- We did not remove slices from streams with an offset or lose a PPS that changes it.
+- We used only Verilator and Vivado's simulator and targeted only Artix-7.
+
+### Correction
+
+The notes for 1.1.0 said that neither top level module had run on a board. That was wrong:
+the board check of 1.1.0 ran `h264_enc_720p`. `h264_enc_720p_axi4` has not run on a board in any version.
+
 ## 1.1.0 (2026-12-28)
 
 Both top level modules take three new inputs with each picture request.
@@ -53,18 +117,18 @@ The module tests compare individual outputs with expected values.
 - **Lost slices.** We removed one or two P slices from each of 20 model streams. FFmpeg can report corruption.
   It continued decoding and every sample matched again after the next complete refresh cycle.
 - **Single modules.** The 56 tests (`make -C sim modules`) detected faults we planted in the modules.
-- **Hardware.** An Arty A7-100T coded 1280x720 from a camera at 30 pictures/s, as for 1.0.0, without a top level module.
+- **Hardware.** An Arty A7-100T coded 1280x720 from a camera at 30 pictures/s with `h264_enc_720p`.
   The camera's colour bars: 60 pictures each with exactly the bytes of the model, at constant QP with the new functions
   off and on, and with rate control for 4 Mbit/s with them on. Live video with slices, refresh and dropping: 10 minutes
   at 4 Mbit/s and one minute at 2 Mbit/s, all 19,783 pictures of the camera coded. The means were 4.000 and 2.003 Mbit/s.
   FFmpeg decodes the recordings without an error. Behind an IDR picture of another recording, 128 joins at the start
   of a refresh cycle gave exact pictures after one cycle.
 - **Vivado 2025.2.1.** Both top level modules met all timing constraints after placement and routing as in 1.0.0.
-  Section 8 of `USER_GUIDE.md` gives the figures.
+  `h264_enc_720p`: 18,697 LUTs, 18,253 flip-flops, 4 DSP blocks and 54.5 block RAM tiles.
 
 ### Not tested
 
-- Neither top level module has run on a board. The board ran the encoder without them.
+- `h264_enc_720p_axi4` has not run on a board.
 - We tested recovery messages only with FFmpeg.
 - We used only Verilator and Vivado's simulator for both top level modules and targeted only Artix-7.
 

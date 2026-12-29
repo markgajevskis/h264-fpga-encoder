@@ -12,6 +12,7 @@ import numpy as np
 
 from .intra_decision import Planes
 from .picture import encode_picture
+from .quantisation import limit_chroma_qp_offset
 from .rate_control import RateController, RateSettings
 from .rows import PictureRows, check_rows
 
@@ -37,7 +38,10 @@ def check_size(width: int, height: int) -> None:
 
 @dataclass(frozen=True)
 class PictureRequest:
-    """Inputs for one picture. A missing rate selects constant QP."""
+    """Inputs for one picture. A missing rate selects constant QP.
+
+    The signed five-bit chroma offset takes effect only on pictures that carry a PPS.
+    """
 
     frame_is_p: bool
     frame_num: int = 0
@@ -49,6 +53,7 @@ class PictureRequest:
     slice_rows: int = 0
     refresh_rows: int = 0
     drop: bool = False
+    chroma_qp_offset: int = 0
 
 
 @dataclass
@@ -68,6 +73,8 @@ def _validate(request: PictureRequest, previous: PictureRequest | None) -> Pictu
         raise ValueError("frame_is_p, rc_reset and drop must be boolean inputs")
     if not isinstance(request.qp, Integral) or not 0 <= request.qp <= 63:
         raise ValueError("qp must be an integer from 0 to 63")
+    if not isinstance(request.chroma_qp_offset, Integral) or not -16 <= request.chroma_qp_offset <= 15:
+        raise ValueError("chroma_qp_offset must be an integer from -16 to 15")
     if request.frame_is_p and previous and previous.qp != request.qp:
         raise ValueError("qp can change only on an IDR picture")
     if request.rc_reset and request.frame_is_p:
@@ -92,6 +99,7 @@ def _validate(request: PictureRequest, previous: PictureRequest | None) -> Pictu
         int(request.slice_rows),
         int(request.refresh_rows),
         bool(request.drop),
+        int(request.chroma_qp_offset),
     )
 
 
@@ -131,6 +139,7 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
     previous = None
     last_idr = None
     refresh_start = 0
+    chroma_qp_offset = 0
     pictures = []
     reconstruction = []
     reference = None
@@ -159,6 +168,8 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
             frame[0].shape[0] // 16, req.slice_rows, req.refresh_rows if req.frame_is_p else 0, refresh_start
         )
         refresh_start = layout.next_start
+        if layout.carries_pps(req.frame_is_p):
+            chroma_qp_offset = limit_chroma_qp_offset(qp, req.chroma_qp_offset)
         unit, reference = encode_picture(
             frame,
             reference if req.frame_is_p else None,
@@ -169,6 +180,7 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
             controller,
             layout,
             req.drop,
+            chroma_qp_offset,
         )
         if controller:
             controller.end_picture(len(unit))

@@ -3,7 +3,7 @@
 
 // This engine chooses how to code each macroblock and reconstructs its samples for deblocking.
 //
-// Pulse frame_start with the slice QP and hold frame_is_p and frame_drop for the picture.
+// Pulse frame_start with the slice QP and hold frame_is_p, frame_drop and chroma_qp_offset for the picture.
 // The mode decision stage requests macroblocks in raster order. Present src_flags one clock before acceptance and
 // through the grant. The first row of each slice has no top prediction or coding neighbours.
 // Supply the QP, slot numbers and motion data together on src_req && src_valid.
@@ -52,6 +52,7 @@ module mb_engine #(
     input  logic                  frame_is_p,
     input  logic                  frame_drop,
     input  logic [5:0]            frame_qp,
+    input  logic signed [4:0]     chroma_qp_offset,
     // requested_qp, 0..51, sets the cost weights and the quantiser of the next macroblock. Below 10
     // a level can be too large for its CAVLC code.
     input  logic [5:0]            requested_qp,
@@ -200,7 +201,7 @@ module mb_engine #(
     logic [MB_X_W-1:0]  cur_mb_x_q;
     logic [MB_Y_W-1:0]  cur_mb_y_q;
     logic [MB_IDX_W-1:0] cur_mb_idx_q;
-    logic [5:0] requested_qp_q;
+    logic [5:0] requested_qp_q, chroma_qp_q;
     // A match with the inferred skip vector is known before the residual is available.
     logic       mb_mv_is_skip_q;
     logic       mb_conv_skip_q;
@@ -719,37 +720,6 @@ module mb_engine #(
         begin
             base = is_cr ? (2 * W_MBS) : 0;
             c_edge_addr = EDGE_AW'(base + int'(x) * 2 + int'(word_idx));
-        end
-    endfunction
-
-    // With zero chroma offset the chroma QP follows luma up to 29, then levels off at 39.
-    function automatic logic [5:0] chroma_qp_from_luma(input logic [5:0] qp_y);
-        begin
-            unique case (qp_y)
-                6'd30: chroma_qp_from_luma = 6'd29;
-                6'd31: chroma_qp_from_luma = 6'd30;
-                6'd32: chroma_qp_from_luma = 6'd31;
-                6'd33: chroma_qp_from_luma = 6'd32;
-                6'd34: chroma_qp_from_luma = 6'd32;
-                6'd35: chroma_qp_from_luma = 6'd33;
-                6'd36: chroma_qp_from_luma = 6'd34;
-                6'd37: chroma_qp_from_luma = 6'd34;
-                6'd38: chroma_qp_from_luma = 6'd35;
-                6'd39: chroma_qp_from_luma = 6'd35;
-                6'd40: chroma_qp_from_luma = 6'd36;
-                6'd41: chroma_qp_from_luma = 6'd36;
-                6'd42: chroma_qp_from_luma = 6'd37;
-                6'd43: chroma_qp_from_luma = 6'd37;
-                6'd44: chroma_qp_from_luma = 6'd37;
-                6'd45: chroma_qp_from_luma = 6'd38;
-                6'd46: chroma_qp_from_luma = 6'd38;
-                6'd47: chroma_qp_from_luma = 6'd38;
-                6'd48: chroma_qp_from_luma = 6'd39;
-                6'd49: chroma_qp_from_luma = 6'd39;
-                6'd50: chroma_qp_from_luma = 6'd39;
-                6'd51: chroma_qp_from_luma = 6'd39;
-                default: chroma_qp_from_luma = qp_y;
-            endcase
         end
     endfunction
 
@@ -1433,7 +1403,7 @@ module mb_engine #(
         {pred_px[3], pred_px[2], pred_px[1], pred_px[0]};
     resid_stream u_loop (
         .clk, .rst(flush), .mb_start(rs_start), .mb_class(rs_i4 ? 2'd1 : rs_i16 ? 2'd0 : 2'd2),
-        .qp_y(requested_qp_q), .qp_c(chroma_qp_from_luma(requested_qp_q)), .drop_luma(drop_luma_q),
+        .qp_y(requested_qp_q), .qp_c(chroma_qp_q), .drop_luma(drop_luma_q),
         .i4_req(rs_i4_req), .eval_regen_accepted(eval_regen_accepted),
         .fwd_req(rs_req), .fwd_blk(rs_blk), .row_valid(rs_take),
         .src_row(src_rd_data),
@@ -1626,6 +1596,8 @@ module mb_engine #(
                             cur_mb_y_q <= f_mb_y_q;
                             cur_mb_idx_q <= f_mb_idx_q;
                             requested_qp_q <= f_requested_qp_q;
+                            // The residual stream samples both QPs after this handoff.
+                            chroma_qp_q <= chroma_qp_pkg::map_qp(f_requested_qp_q, chroma_qp_offset);
                             mb_mv_is_skip_q <= f_mv_is_skip_q && f_is_p16_q;
                             mb_conv_skip_q <= 1'b0;
                             mb_is_p16_q <= f_is_p16_q;

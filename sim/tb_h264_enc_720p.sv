@@ -41,7 +41,9 @@
 //              each picture: is_p frame_num idr_pic_id frame_gap set_cbr set_mean
 //              set_p_target set_idr_target set_buf set_qp_min set_qp_max, and
 //              the length of the picture in the stream in bytes. Append slice_rows
-//              and refresh_rows, then optionally frame_drop. Omitted values default to zero.
+//              and refresh_rows, then optionally frame_drop, frame_chroma_qp_offset
+//              and qp (0..63, defaults to the header value for each picture).
+//              Other omitted values default to zero.
 //   .yuv       input, planar 4:2:0, 8 bit: Y, Cb, Cr of each picture
 //   .264       expected stream
 //   .rec.yuv   expected reconstruction, same layout as the input
@@ -275,7 +277,7 @@ module tb_h264_enc_720p;
     // The numbers of one picture in the .txt file.
     localparam int IS_P = 0, FRAME_NUM = 1, IDR_PIC_ID = 2, GAP = 3, CBR = 4, MEAN = 5,
                    P_TARGET = 6, IDR_TARGET = 7, BUFFER = 8, QP_MIN = 9, QP_MAX = 10,
-                   BYTES = 11, SLICE_ROWS = 12, REFRESH_ROWS = 13, DROP = 14, FIELDS = 15;
+                   BYTES = 11, SLICE_ROWS = 12, REFRESH_ROWS = 13, DROP = 14, OFFSET = 15, PIC_QP = 16, FIELDS = 17;
 
     // ------------------------------------------------------------ clocks, reset
     logic clk = 1'b0, axi_clk = 1'b0;
@@ -321,10 +323,46 @@ module tb_h264_enc_720p;
         end
     endtask
 
+    // Read whole decimal fields. A partial $sscanf can hide trailing text and
+    // Vivado's simulator can write variables for which the line has no value.
+    task automatic read_options(input int picture, input string line);
+        int field, value, digits;
+        bit negative;
+        byte ch;
+        field = SLICE_ROWS;
+        digits = 0;
+        negative = 0;
+        value = 0;
+        for (int j = 0; j <= line.len(); j++) begin
+            if (j == line.len()) ch = " ";
+            else ch = line[j];
+            if (ch == " " || (ch >= 9 && ch <= 13)) begin
+                if (digits > 0) begin
+                    if (field == FIELDS) fail("too many optional fields in the .txt file");
+                    pic[picture][field] = negative ? -value : value;
+                    field++;
+                    digits = 0;
+                    negative = 0;
+                    value = 0;
+                end
+            end else if (ch >= "0" && ch <= "9") begin
+                value = 10 * value + int'(ch) - 48;
+                if (value > 1023) fail("optional field outside -1023..1023 in the .txt file");
+                digits++;
+            end else if ((ch == "-" || ch == "+") && digits == 0) begin
+                if (j + 1 >= line.len() || line[j+1] < "0" || line[j+1] > "9")
+                    fail("expected digits after a sign in the .txt file");
+                negative = ch == "-";
+            end else fail("expected whole numbers in the optional fields of the .txt file");
+        end
+        if (field == REFRESH_ROWS) fail("frame_slice_rows without refresh_rows in the .txt file");
+        for (int j = field; j < FIELDS; j++) pic[picture][j] = j == PIC_QP ? qp_value : 0;
+    endtask
+
     initial begin
         real clk_ns, axi_ns, slow;
         string extra;
-        int slices, refresh, drop, fields;
+        int slices, refresh, drop, offset, picture_qp;
         vec = "";
         verbose = $test$plusargs("verbose") != 0;
         reset_by_rst = !AXI4 || $test$plusargs("reset_by_rst") != 0;
@@ -354,32 +392,32 @@ module tb_h264_enc_720p;
         if (fd_rec == 0) fail("cannot open the .rec.yuv file");
         if ($fscanf(fd_txt, "%d %d %d %d", width, height, pictures, qp_value) != 4)
             fail("the .txt file has no header");
+        if (qp_value < 0 || qp_value > 63) fail("expected header qp in 0..63");
         if (width != W || height != H)
             fail($sformatf("the vector is %0dx%0d, the bench is built for %0dx%0d", width, height, W, H));
         if (pictures < 1 || pictures > MAX_PICTURES) fail("unsupported number of pictures");
         for (int i = 0; i < pictures; i++) begin
             for (int j = 0; j <= BYTES; j++)
                 if ($fscanf(fd_txt, "%d", pic[i][j]) != 1) fail("the .txt file is too short");
-            fields = 0;
-            if ($fgets(extra, fd_txt) > 0) fields = $sscanf(extra, "%d %d %d", slices, refresh, drop);
-            if (fields == 1) fail("frame_slice_rows without refresh_rows in the .txt file");
-            // Vivado's simulator can change variables for which the line has no value.
-            if (fields < 2) begin
-                slices = 0;
-                refresh = 0;
-            end
-            if (fields < 3) drop = 0;
+            if ($fgets(extra, fd_txt) == 0) extra = "";
+            read_options(i, extra);
+            slices = pic[i][SLICE_ROWS];
+            refresh = pic[i][REFRESH_ROWS];
+            drop = pic[i][DROP];
+            offset = pic[i][OFFSET];
+            picture_qp = pic[i][PIC_QP];
+            if (picture_qp < 0 || picture_qp > 63) fail("expected picture qp in 0..63");
+            if (i > 0 && pic[i][IS_P] != 0 && picture_qp != pic[i-1][PIC_QP])
+                fail("qp change at a P picture");
+            if (offset < -16 || offset > 15) fail("expected frame_chroma_qp_offset in -16..15");
             if (slices < 0 || slices > 1023 || refresh < 0 || refresh > 1023)
                 fail("expected two row counts in 0..1023");
             if (drop < 0 || drop > 1) fail("expected frame_drop in 0..1");
-            pic[i][SLICE_ROWS] = slices;
-            pic[i][REFRESH_ROWS] = refresh;
-            pic[i][DROP] = drop;
         end
         slow = AXI4 && axi_ns > clk_ns ? axi_ns / clk_ns : 1.0;     // a slower memory clock stretches everything
         if (!$value$plusargs("timeout=%d", timeout))
             timeout = longint'(200_000.0 + real'(reset_at)
-                               + slow * (real'(reset_len) + 8_000.0 * real'(W_MBS * H_MBS) * real'(pictures)));
+                               + slow * (real'(reset_len) + (8_000.0 * real'(W_MBS * H_MBS) + 2.0) * real'(pictures)));
         #1 rst <= 1'b1;
         axi_rst <= 1'b1;
         #1 options_read = 1'b1;
@@ -411,9 +449,10 @@ module tb_h264_enc_720p;
     logic [7:0]   frame_gap;
     logic [9:0]   frame_slice_rows, frame_refresh_rows;
     logic         frame_drop;
+    logic signed [4:0] frame_chroma_qp_offset;
     logic [23:0]  set_mean, set_p_target, set_idr_target, set_buf;
     logic [5:0]   set_qp_min, set_qp_max;
-    wire  [5:0]   qp = 6'(qp_value);
+    logic [5:0]   qp;
     logic         s_tvalid, s_tuser, s_tlast;
     wire          s_tready;
     logic [15:0]  s_tdata;
@@ -458,6 +497,7 @@ module tb_h264_enc_720p;
             .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
             .frame_num(frame_num), .idr_pic_id(idr_pic_id), .qp(qp),
             .frame_slice_rows(frame_slice_rows), .frame_refresh_rows(frame_refresh_rows), .frame_drop(frame_drop),
+            .frame_chroma_qp_offset(frame_chroma_qp_offset),
             .frame_gap(frame_gap), .set_cbr(set_cbr), .set_mean(set_mean),
             .set_p_target(set_p_target), .set_idr_target(set_idr_target), .set_buf(set_buf),
             .set_qp_min(set_qp_min), .set_qp_max(set_qp_max), .rc_reset(1'b0), .st_clear(1'b0),
@@ -517,6 +557,7 @@ module tb_h264_enc_720p;
             .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
             .frame_num(frame_num), .idr_pic_id(idr_pic_id), .qp(qp),
             .frame_slice_rows(frame_slice_rows), .frame_refresh_rows(frame_refresh_rows), .frame_drop(frame_drop),
+            .frame_chroma_qp_offset(frame_chroma_qp_offset),
             .frame_gap(frame_gap), .set_cbr(set_cbr), .set_mean(set_mean),
             .set_p_target(set_p_target), .set_idr_target(set_idr_target), .set_buf(set_buf),
             .set_qp_min(set_qp_min), .set_qp_max(set_qp_max), .rc_reset(1'b0), .st_clear(1'b0),
@@ -561,15 +602,25 @@ module tb_h264_enc_720p;
 
     // ------------------------------------------------------------ picture requests
     // The fields are valid with frame_start only and all ones otherwise.
-    int c_pic;
+    int c_pic, o_pic, d_pic;
+    // Sample both counters after the stream and memory checks at the rising edge.
+    int complete;
+    always @(negedge clk) complete = o_pic < d_pic ? o_pic : d_pic;
+
     always @(posedge clk) begin
         if (tb_rst || (frame_start && frame_ready)) begin
             frame_start <= 1'b0;
-            {frame_slice_rows, frame_refresh_rows, frame_drop} <= '1;
+            {frame_slice_rows, frame_refresh_rows, frame_drop, frame_chroma_qp_offset} <= '1;
             {frame_is_p, set_cbr, frame_num, idr_pic_id, frame_gap} <= '1;
             {set_mean, set_p_target, set_idr_target, set_buf, set_qp_min, set_qp_max} <= '1;
         end
-        if (tb_rst) c_pic = 0;
+        if (tb_rst) begin
+            c_pic = 0;
+            qp <= qp_value[5:0];
+        end else if (c_pic < pictures && pic[c_pic][PIC_QP][5:0] != qp) begin
+            // Both interfaces register qp. Give it a rising edge before the request handshake.
+            if (complete == c_pic) qp <= pic[c_pic][PIC_QP][5:0];
+        end
         else if ((!frame_start || frame_ready) && c_pic < pictures && !stalled(seed, stall, 0, clock)) begin
             frame_start    <= 1'b1;
             frame_is_p     <= 1'(pic[c_pic][IS_P]);
@@ -578,6 +629,7 @@ module tb_h264_enc_720p;
             frame_slice_rows <= 10'(pic[c_pic][SLICE_ROWS]);
             frame_refresh_rows <= 10'(pic[c_pic][REFRESH_ROWS]);
             frame_drop <= pic[c_pic][DROP][0];
+            frame_chroma_qp_offset <= pic[c_pic][OFFSET][4:0];
             frame_gap      <= 8'(pic[c_pic][GAP]);
             set_cbr        <= 1'(pic[c_pic][CBR]);
             set_mean       <= 24'(pic[c_pic][MEAN]);
@@ -643,7 +695,7 @@ module tb_h264_enc_720p;
             fail("unknown value on an output");
 
     // ---------------------------------------------------------------- byte stream
-    int o_pic, o_byte;
+    int o_byte;
     longint o_total;
     always @(posedge clk) begin
         if (tb_rst) begin
@@ -677,7 +729,7 @@ module tb_h264_enc_720p;
     longint first_beat [0:MAX_PICTURES-1];  // clock numbers
     longint duration, slowest;
     bit     duration_due;
-    int     d_pic, started;
+    int     started;
     always @(posedge clk) begin
         if (tb_rst) begin
             d_pic = 0; slowest = 0; started = 0; duration_due = 1'b0;

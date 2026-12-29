@@ -118,10 +118,8 @@ def encode_intra(pos: Position, choice: IntraChoice, use4: bool, qp: int) -> Mac
     else:
         pred = pos.edges(0, False).luma(choice.mode16)
         luma = _component(pos.block(0), pred, qp, True)
-    cb, cr = (
-        _component(pos.block(i), pos.edges(i, False).chroma(choice.chroma), chroma_qp(qp), True)
-        for i in (1, 2)
-    )
+    qpc = chroma_qp(qp, pos.chroma_qp_offset)
+    cb, cr = (_component(pos.block(i), pos.edges(i, False).chroma(choice.chroma), qpc, True) for i in (1, 2))
     return Macroblock.assemble(luma, cb, cr, choice, None)
 
 
@@ -139,8 +137,9 @@ def encode_inter(
     Derive both chroma predictions from the same vector.
     """
     luma = _component(pos.block(0), pred, qp, False, drop)
+    qpc = chroma_qp(qp, pos.chroma_qp_offset)
     cb, cr = (
-        _component(pos.block(i), chroma_block(plane, pos.x * 8, pos.y * 8, mv), chroma_qp(qp), False)
+        _component(pos.block(i), chroma_block(plane, pos.x * 8, pos.y * 8, mv), qpc, False)
         for i, plane in enumerate((cb_ref, cr_ref), 1)
     )
     return Macroblock.assemble(luma, cb, cr, None, mv)

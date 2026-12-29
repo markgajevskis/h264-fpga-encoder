@@ -9,6 +9,7 @@ from pathlib import Path
 from random import Random
 from typing import TYPE_CHECKING
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import cocotb
 from cocotb.clock import Clock
@@ -73,7 +74,12 @@ def run(file: str, *dependencies: str, **parameters: int) -> None:
             build_args=["--assert"],
             timescale=("1ns", "1ps"),
         )
-    sim.test(hdl_toplevel=top, test_module=test, build_dir=build)
+    results = sim.test(hdl_toplevel=top, test_module=test, build_dir=build)
+    # A filter leaves a skipped entry for each test it excludes.
+    cases = [case for case in ElementTree.parse(results).iter("testcase") if case.find("skipped") is None]
+    assert cases, f"No cocotb tests ran in {test}"
+    for case in cases:
+        assert case.find("failure") is None and case.find("error") is None, case.get("name")
 
 
 def drive(dut: object, **inputs: int) -> None:

@@ -16,6 +16,7 @@ from h264_model.intra_decision import Planes, Position
 from h264_model.mode_decision import InterDecision, intra
 from h264_model.motion_search import search
 from h264_model.motion_vectors import ZERO, predictors
+from h264_model.parameter_sets import pps
 from h264_model.rows import PictureRows, Row
 from h264_model.video import video_requests
 
@@ -46,9 +47,30 @@ class _Bits:
         zeros = self.bits.index("1")
         return self.read(2 * zeros + 1) - 1
 
+    def se(self) -> int:
+        code = self.ue()
+        return (code + 1) // 2 if code % 2 else -(code // 2)
+
     def padding(self) -> None:
         assert 1 <= len(self.bits) <= 8
         assert self.bits == "1".ljust(len(self.bits), "0")
+
+
+@pytest.mark.parametrize("qp", [10, 16, 26, 30, 51])
+def test_pps_chroma_offset(qp: int) -> None:
+    for offset in range(-12, 13):
+        (unit,) = _units(pps(qp, offset))
+        assert unit[0] == 0x68
+        bits = _Bits(unit[1:])
+        assert bits.ue() == bits.ue() == 0
+        assert bits.read(2) == 0
+        assert bits.ue() == bits.ue() == bits.ue() == 0
+        assert bits.read(3) == 0
+        assert bits.se() == qp - 26
+        assert bits.se() == 0
+        assert bits.se() == offset
+        assert bits.read(3) == 0b100
+        bits.padding()
 
 
 def _header(unit: bytes, req: PictureRequest, row: int, idc: int = 0, delta: int = 0) -> _Bits:

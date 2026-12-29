@@ -91,6 +91,7 @@ def picture_requests(
     slice_rows: int = 0,
     refresh_rows: int = 0,
     drop: bool = False,
+    chroma_qp_offset: int = 0,
 ) -> list[PictureRequest]:
     """Schedule an IDR every ten pictures by default, or just once with refresh."""
     check_rows(slice_rows, refresh_rows)
@@ -100,6 +101,8 @@ def picture_requests(
     count = int(count)
     if not isinstance(qp, Integral) or not 0 <= qp <= 63:
         raise ValueError("qp must be an integer from 0 to 63")
+    if not isinstance(chroma_qp_offset, Integral) or not -16 <= chroma_qp_offset <= 15:
+        raise ValueError("chroma_qp_offset must be an integer from -16 to 15")
     qp = int(qp)
     if rate is not None and not isinstance(rate, RateSettings):
         raise ValueError("rate must be RateSettings or None")
@@ -114,6 +117,7 @@ def picture_requests(
             slice_rows=int(slice_rows),
             refresh_rows=int(refresh_rows),
             drop=drop,
+            chroma_qp_offset=int(chroma_qp_offset),
         )
         for i in range(count)
     ]
@@ -131,11 +135,13 @@ def encode_sequence(
     slice_rows: int = 0,
     refresh_rows: int = 0,
     drop: bool = False,
+    chroma_qp_offset: int = 0,
 ) -> SequenceResult:
     """Encode Y, Cb, Cr frames at constant QP or a target bitrate in bit/s.
 
     Each plane is a 2-D uint8 array. Luma dimensions are multiples of 16.
     Both row counts are in macroblock rows. Zero disables each feature.
+    The Cb and Cr offset ranges from -12 to 12 and keeps chroma QP at least 4.
     Set drop to remove sparse unit levels from inter luma.
     The default IDR period is ten, or zero with refresh. Zero schedules
     one IDR and budgets for a continuous stream with refresh or for the
@@ -146,7 +152,18 @@ def encode_sequence(
     if not isinstance(frames, Sized):
         frames = list(frames)
     requests = video_requests(
-        len(frames), qp, idr_period, bitrate, fps, clock_hz, qp_min, qp_max, slice_rows, refresh_rows, drop
+        len(frames),
+        qp,
+        idr_period,
+        bitrate,
+        fps,
+        clock_hz,
+        qp_min,
+        qp_max,
+        slice_rows,
+        refresh_rows,
+        drop,
+        chroma_qp_offset,
     )
     return encode_pictures(frames, requests)
 
@@ -163,10 +180,13 @@ def video_requests(
     slice_rows: int = 0,
     refresh_rows: int = 0,
     drop: bool = False,
+    chroma_qp_offset: int = 0,
 ) -> list[PictureRequest]:
     """Apply the same video settings to the command line and Python inputs."""
     if not isinstance(qp, Integral) or not 10 <= qp <= 51:
         raise ValueError("qp must be an integer from 10 to 51")
+    if not isinstance(chroma_qp_offset, Integral) or not -12 <= chroma_qp_offset <= 12:
+        raise ValueError("chroma_qp_offset must be an integer from -12 to 12")
     check_rows(slice_rows, refresh_rows)
     idr_period = _schedule(idr_period, refresh_rows)
     _limits(qp_min, qp_max)
@@ -174,7 +194,7 @@ def video_requests(
     if bitrate is not None:
         period = idr_period if refresh_rows else idr_period or count
         rate = rate_settings(bitrate, fps, period, clock_hz, qp_min, qp_max)
-    return picture_requests(count, qp, idr_period, rate, slice_rows, refresh_rows, drop)
+    return picture_requests(count, qp, idr_period, rate, slice_rows, refresh_rows, drop, chroma_qp_offset)
 
 
 class RawVideo:

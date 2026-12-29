@@ -18,7 +18,7 @@ def test_resid_stream() -> None:
     run(__file__, "block_mapping_pkg", "quant_tables_pkg", "xform_rc", "quant_lanes")
 
 
-def reference(kind: int, qp: int, src: np.ndarray, pred: np.ndarray) -> tuple[dict, np.ndarray]:
+def reference(kind: int, qp: int, qpc: int, src: np.ndarray, pred: np.ndarray) -> tuple[dict, np.ndarray]:
     """Convert model scans to the level bank's raster order."""
     bank = {}
     pixels = np.empty_like(src)
@@ -37,7 +37,7 @@ def reference(kind: int, qp: int, src: np.ndarray, pred: np.ndarray) -> tuple[di
             for k, (i, j) in enumerate(order):
                 plane[i * 4 : i * 4 + 4, j * 4 : j * 4 + 4] = samples[base + k]
             planes.append(plane)
-        comp = _component(*planes, chroma_qp(qp) if base else qp, kind != 2)
+        comp = _component(*planes, qpc if base else qp, kind != 2)
         for k, (i, j) in enumerate(order):
             pixels[base + k] = comp.decoded[i * 4 : i * 4 + 4, j * 4 : j * 4 + 4]
             raster = np.zeros(16, dtype=int)
@@ -51,14 +51,21 @@ def reference(kind: int, qp: int, src: np.ndarray, pred: np.ndarray) -> tuple[di
 
 
 async def macroblock(
-    dut: object, rng: Random, kind: int, qp: int, stall: bool, abort: bool = False, drop: int = 0
+    dut: object, rng: Random, kind: int, qp: int, stall: bool, abort: bool = False, drop: int = 0,
+    offset: int = 0,
 ) -> None:
     src, pred = np.random.default_rng(rng.getrandbits(32)).integers(256, size=(2, 24, 4, 4))
     src[0], pred[0] = 255, 0
     src[1], pred[1] = 0, 255
     if qp == 51:
         src[2] = pred[2]
-    expected, pixels = reference(kind, qp, src, pred)
+    qpc = chroma_qp(qp, offset)
+    if qpc == 4:
+        src[16:20], pred[16:20] = 255, 0
+        src[20:], pred[20:] = 0, 255
+    expected, pixels = reference(kind, qp, qpc, src, pred)
+    if qpc == 4:
+        assert (expected[392], expected[396]) == (2040, -2040)
     # Level writes stay intact. A masked quadrant reconstructs the prediction.
     if kind == 2:
         for b in range(16):
@@ -70,7 +77,7 @@ async def macroblock(
         drop_luma=0,
         mb_class=kind,
         qp_y=qp,
-        qp_c=chroma_qp(qp),
+        qp_c=qpc,
         row_valid=0,
         eval_regen_accepted=0,
         recon_ready=kind == 1 or not stall,
@@ -169,3 +176,7 @@ async def levels_and_samples(dut: object) -> None:
     for mask in (1, 2, 4, 8, 5, 10, 15):
         await macroblock(dut, rng, 2, 30, mask == 15, drop=mask)
     await macroblock(dut, rng, 0, 26, False, drop=15)
+
+    for kind in range(3):
+        for qp, offset in ((16, -12), (51, 12), (29, 6), (10, -5), (10, -4), (10, -3), (10, -2), (10, -1)):
+            await macroblock(dut, rng, kind, qp, False, offset=offset)

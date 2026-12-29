@@ -7,7 +7,7 @@
 // sends filtered samples to the writer while the byte FIFO feeds the output.
 //
 // Present frame_start with frame_ready to queue one request, including identifiers,
-// row counts, frame_drop, frame_gap and set_* values. Start with an IDR picture.
+// row counts, chroma QP offset, frame_drop, frame_gap and set_* values. Start with an IDR picture.
 // Use an even macroblock width for aligned chroma reads. Input may run ahead of encoding. Send each pair of luma
 // lines with the interleaved Cb/Cr line between them, two samples per beat, low byte first.
 // Hold valid and payload until ready on both streams and on memory commands and data.
@@ -39,6 +39,7 @@ module enc_system #(
     input  wire               frame_is_p,
     input  wire [9:0]         frame_slice_rows,     // Macroblock rows per slice, zero for no regular cuts.
     input  wire [9:0]         frame_refresh_rows,   // Intra rows per P picture, zero to stop the cycle.
+    input  wire signed [4:0]  frame_chroma_qp_offset, // Sampled with the request, applied with a PPS.
     input  wire               frame_drop,           // Drop sparse unit levels in inter luma.
     input  wire [3:0]         frame_num,
     input  wire [3:0]         idr_pic_id,
@@ -125,6 +126,7 @@ module enc_system #(
     // Copy the pending settings together so the controller sees stable inputs throughout setup.
     logic       pend_cbr, pend_rc_reset, cur_cbr, cur_rc_reset, rst_req;
     logic [7:0] pend_gap, cur_gap;
+    logic signed [4:0] pend_offset, cur_offset;
     logic [9:0] pend_slice_rows, pend_refresh_rows, cur_slice_rows, cur_refresh_rows;
     logic [23:0] pend_mean, pend_p_target, pend_idr_target, pend_buf;
     logic [23:0] cur_mean, cur_p_target, cur_idr_target, cur_buf;
@@ -150,6 +152,7 @@ module enc_system #(
             src_frame_start <= 1'b0; enc_frame_start <= 1'b0;
             pend_cbr <= 1'b0; pend_rc_reset <= 1'b0; pend_gap <= '0;
             pend_drop <= 1'b0; cur_drop <= 1'b0;
+            pend_offset <= '0; cur_offset <= '0;
             pend_slice_rows <= '0; pend_refresh_rows <= '0;
             cur_slice_rows <= '0; cur_refresh_rows <= '0;
             pend_mean <= '0; pend_p_target <= '0; pend_idr_target <= '0; pend_buf <= '0;
@@ -173,6 +176,7 @@ module enc_system #(
                 pend_v <= 1'b1; pend_is_p <= frame_is_p; pend_drop <= frame_drop;
                 pend_frame_num <= frame_num; pend_idr_pic_id <= idr_pic_id;
                 pend_cbr <= set_cbr; pend_gap <= frame_gap;
+                pend_offset <= frame_chroma_qp_offset;
                 pend_slice_rows <= frame_slice_rows; pend_refresh_rows <= frame_refresh_rows;
                 pend_mean <= set_mean; pend_p_target <= set_p_target;
                 pend_idr_target <= set_idr_target; pend_buf <= set_buf;
@@ -188,6 +192,7 @@ module enc_system #(
                     cur_frame_num <= pend_frame_num;
                     cur_idr_pic_id <= pend_idr_pic_id;
                     cur_cbr <= pend_cbr; cur_rc_reset <= pend_rc_reset; cur_gap <= pend_gap;
+                    cur_offset <= pend_offset;
                     cur_slice_rows <= pend_slice_rows; cur_refresh_rows <= pend_refresh_rows;
                     cur_mean <= pend_mean; cur_p_target <= pend_p_target;
                     cur_idr_target <= pend_idr_target; cur_buf <= pend_buf;
@@ -376,6 +381,7 @@ module enc_system #(
         .mv_query_mvp_x(mv_query_mvp_x), .mv_query_mvp_y(mv_query_mvp_y),
         .clk(clk), .rst(rst), .frame_start(enc_frame_start),
         .frame_is_p(cur_is_p), .frame_drop(cur_drop), .frame_num(cur_frame_num),
+        .frame_chroma_qp_offset(cur_offset),
         .qp(base_qp), .slice_qp_delta(core_slice_qp_delta), .requested_qp(core_requested_qp),
         .idr_pic_id(cur_idr_pic_id),
         .src_req(enc_src_req), .src_mb_x(enc_src_mb_x), .src_mb_y(enc_src_mb_y),

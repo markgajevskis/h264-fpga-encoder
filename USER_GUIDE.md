@@ -39,7 +39,8 @@ It takes progressive video, 4:2:0 with 8 bits per sample, and writes an H.264 by
 | Motion search | Whole samples from -16 to +16 horizontally and -4 to +4 vertically around the zero vector, then half and quarter samples. |
 | Intra macroblocks | Intra 4x4 with all nine modes. Intra 16x16 with vertical, horizontal and DC. Chroma with DC, horizontal and vertical. |
 | Transform and entropy coding | 4x4 transform, CAVLC. On request, isolated small coefficients of inter macroblocks are dropped. |
-| Deblocking | In the loop, both offsets 0, across the edges of slices too. Only the edge below a refreshed band is left out. |
+| Deblocking | In the loop, across slices except below a refreshed band. The alpha and beta offsets are 0. |
+| Chroma QP | One offset for Cb and Cr, set with each PPS. See section 5. |
 | Rate control | Per picture: constant QP, or a mean bit rate, for which the encoder chooses a QP for every macroblock row. |
 | Parameter sets | One SPS and one PPS in front of every IDR picture and of every picture that starts a refresh cycle. |
 
@@ -58,11 +59,12 @@ Limits:
   first may total at most 345,600 bytes (Annex A). At 352x288 the encoder signals Level 1.1, which allows
   3000 macroblocks/s or about 7.6 pictures/s. A higher rate can need a higher level.
 - To keep the picture order count in range, send an IDR at least every 2^30 coded pictures (414 days at 30 pictures/s).
-- The lowest QP is 10, with rate control 20. Below 10 a strong edge can need a coefficient that is too large for the
-  codes of the Baseline profile.
-- The standard allows at most 3200 bits for one macroblock (Annex A). The encoder does not watch this limit, and it has no
-  I_PCM macroblocks, which are meant for such cases. In a test picture of black and white noise, macroblocks went above it
-  at QPs up to 22. In the first two pictures of six camera clips of 352x288 the largest macroblock had 2524 bits at QP 10.
+- The minimum luma QP is 10 at constant QP and 20 with rate control. The encoder limits the chroma QP offset
+  to keep the chroma QP at least 4. Lower values can produce levels too large for Baseline coefficient codes.
+- Annex A allows at most 3200 bits per macroblock. The encoder neither checks this limit nor supports I_PCM.
+  Black and white noise in all three planes exceeded the limit at QPs up to 22 with chroma QP offset 0, 24 with -3,
+  25 with -6 and 27 with -12. With offset 0, the largest macroblock in the first two pictures of six 352x288 camera
+  clips took 2524 bits at QP 10.
 - Movement of more than about 16 samples horizontally or 4 samples vertically per picture is outside the search. Such
   areas cost more bits; many of their macroblocks become intra.
 - One stream per instance. The picture size is fixed at synthesis.
@@ -118,11 +120,12 @@ The comment at its head says what it does and how it is timed. In the order of t
 | `mem_burst_pkg` | Widths of the memory port. |
 | `bs_out_axis` | Byte FIFO at the output. |
 | **`rtl/core`** | **From macroblocks to NAL units** |
-| `enc_core` | Writes parameter sets, slice header and macroblock data in order. Contains the deblocking filter. |
+| `enc_core` | Limits and holds the offset. Writes headers and macroblocks. Contains the deblocking filter. |
 | `mb_engine` | Macroblock engine. One part decides how to code a macroblock while the other codes and reconstructs the one before. |
 | `mb_source_stream` | Four buffers for source macroblocks, for the core and the motion search. |
 | `row_context` | What the next macroblock row needs: samples of the bottom lines, coefficient counts and modes. |
 | `block_mapping_pkg` | Orders of blocks and coefficients. |
+| `chroma_qp_pkg` | Maps luma QP plus offset to chroma QP for quantisation and deblocking. |
 | **`rtl/inter`** | **Motion search and prediction** |
 | `ref_mb_source_stream` | Runs the search ahead of the macroblock engine and holds the results of two macroblocks. |
 | `p16_subpel_search` | The motion search. It consists of the units named `subpel_*`. |
@@ -151,7 +154,9 @@ The comment at its head says what it does and how it is timed. In the order of t
 | `expgolomb_ue`, `expgolomb_se` | Exp-Golomb codes. |
 | `cavlc_merge64`, `bit_chunker`, `bit_writer` | Pack code words into bytes. |
 | **`rtl/syntax`** | **Headers** |
-| `sps_rom`, `pps_rom`, `slice_header_writer` | Parameter sets and slice header. |
+| `sps_rom` | Sequence parameters for the picture size. |
+| `pps_rom` | Picture parameters including the initial luma QP and the chroma QP offset. |
+| `slice_header_writer` | Slice header. |
 | `mb_field_ser` | Macroblock header. |
 | `nal_packetizer` | Emulation prevention bytes. |
 | **`rtl/deblock`** | **Deblocking filter** |
@@ -186,12 +191,15 @@ We simulated 1280x720 and 128x80. At nine more sizes we ran three pictures witho
 and four with all three. The sizes were 64x48, 64x544, 2016x48, 256x80, 128x160, 256x160, 320x112, 352x288
 and 640x480.
 
-The six random test sizes were 64x48, 64x64, 96x48, 96x80, 128x80 and 160x128. These runs bring the total to 15 sizes.
+The random sequences used 64x48, 64x64, 96x48, 96x80, 128x80 and 160x128, and one of them 64x1024. These runs bring the
+total to 16 sizes.
 
 ## 4. Ports
 
 Except for asynchronous reset assertion on the AXI4 variant, the encoder samples inputs on rising clock edges.
 A transfer takes place when valid and ready are both high at that edge. The sender holds valid and its data until then.
+
+The tables group the ports by function. The modules declare them in another order, so connect them by name.
 
 ### Clock and reset
 
@@ -230,11 +238,12 @@ A transfer takes place when valid and ready are both high at that edge. The send
 | `frame_slice_rows` | in | 10 | Macroblock rows in a slice. 0, or `H_MBS` and more: one slice per picture, two if a refresh ends inside it. |
 | `frame_refresh_rows` | in | 10 | Rows to refresh per P picture (R). Keep R constant until the cycle ends or an IDR arrives. Zero disables refresh and abandons any cycle. IDR pictures ignore R. |
 | `frame_drop` | in | 1 | P picture: 1 drops small luma coefficients of inter macroblocks. Ignored for an IDR picture. |
+| `frame_chroma_qp_offset` | in | 5, signed | Offset for Cb and Cr, applied with a PPS and limited to -12 to 12, for a `qp` below 16 to 4 - `qp` and more. Tie to `5'sd0` if unused. See section 5. |
 | `qp` | in | 6 | 10 to 51: the constant QP. A value below 10 acts as 10, one above 51 as 51. With rate control the QP at a start, section 6. |
 
 All of them except `qp` are taken with the request. The encoder reads `qp` while it codes the picture. Change `qp` only when
-all requested pictures are complete, stream and memory, and make the next picture an IDR picture, because the PPS contains
-the value too.
+all requested pictures are complete, stream and memory, and at least one clock before the next `frame_start`. Make that
+picture an IDR picture, because the PPS contains the value too.
 
 ### Rate control
 
@@ -286,6 +295,9 @@ the start of a picture again by itself: reset it.
 Every NAL unit begins with `00 00 00 01`. An IDR picture contains SPS (`67`), PPS (`68`) and slices (`65`).
 A P picture contains slices (`41`). At a cycle start, SPS and PPS precede them, with a recovery point SEI (`06`)
 for cycles of at most 16 pictures (section 5). Concatenate the pictures in order to make an Annex B file.
+
+The picture size determines the SPS. The PPS has three to five payload bytes, excluding the start code and NAL
+header. Its length depends on `qp` and the chroma QP offset.
 
 A FIFO of 4096 bytes stands before this port. When less than half of it is free, the encoder pauses. No byte is lost,
 however long `m_tready` stays low, but a long pause reaches the video input.
@@ -541,6 +553,61 @@ five differences from coding the same clip at the same QP without dropping.
 
 At equal luma PSNR these clips used 4.1 % fewer bits on average (Bjontegaard rate), from 6.6 % fewer to 0.2 % more.
 
+### Chroma QP offset
+
+Use a negative `frame_chroma_qp_offset` for finer colour detail, for example on red lettering or edges for chroma
+keying. Use a positive offset to save bits when colour detail matters less. Tie the input to 0 for no adjustment.
+
+The encoder samples the signed input when `frame_start` and `frame_ready` are both high. Only a picture with a PPS
+sets the offset. This means an IDR picture or a P picture that starts a refresh cycle. The encoder applies the
+offset to that picture and keeps it until the next PPS. It ignores the input on every other request.
+
+- With an IDR every 10 pictures and refresh off, set -6 on picture 0 and +3 on picture 10. Pictures 0 through 9
+  use -6 and pictures 10 through 19 use +3.
+- With one IDR at picture 0 and three rows of refresh per P picture at 1280x720, each cycle takes 15 pictures.
+  A value of -3 on picture 1 applies through picture 15. Set 0 on picture 16 to remove the offset.
+
+The encoder first limits `qp` to 10 through 51. At each PPS it limits the offset to the range from
+`max(-12, 4 - qp)` to +12. At `qp` = 10 a request for -12 gives -6. From `qp` = 16 the full range applies.
+This uses the input `qp` with rate control too, not the QP of a row.
+The PPS field `chroma_qp_index_offset` carries this limited value for both Cb and Cr.
+
+For each macroblock the encoder adds the offset to the luma QP, clips the sum to 0 through 51 and maps it
+through H.264 Table 8-15. For example, luma QP 30 with offset 0 gives chroma QP 29. The encoder uses the result
+for chroma AC and DC quantisation and inverse quantisation. For deblocking it maps each side of an edge before
+averaging the two chroma QPs.
+
+At constant QP, changing only the offset leaves every reconstructed luma sample identical. With rate control,
+the extra bits for finer chroma can raise the luma QP and cost luma detail.
+
+We measured changes in size and PSNR from offset 0 at offsets -12, -6, -3, +3, +6 and +12 over 12 pictures
+of each of five 1280x720 clips at constant QPs 22, 26, 30, 34 and 38. Each entry averages the 25 differences.
+The ranges are those of the five clip means.
+
+| Offset | Bytes, mean (range over the clips) | PSNR Cb | PSNR Cr |
+|---:|---:|---:|---:|
+| -12 | +86.3 % (+53.2 to +139.7) | +5.39 dB | +4.80 dB |
+| -6 | +18.7 % (+13.2 to +26.6) | +2.31 dB | +2.09 dB |
+| -3 | +6.3 % (+4.2 to +8.4) | +1.08 dB | +1.01 dB |
+| +3 | -3.2 % (-4.4 to -2.1) | -0.97 dB | -0.90 dB |
+| +6 | -4.7 % (-6.5 to -3.1) | -1.74 dB | -1.66 dB |
+| +12 | -6.0 % (-8.8 to -4.0) | -2.95 dB | -2.89 dB |
+
+We measured the effect of the offset over 60 pictures of each clip with rate control set to that clip's
+bit rate at constant QP 30.
+
+| Offset | Bytes, mean (range over the clips) | Mean luma QP | PSNR Y | PSNR Cb | PSNR Cr |
+|---:|---:|---:|---:|---:|---:|
+| -12 | +0.5 % (-0.7 to +1.8) | +3.8 | -2.06 dB | +3.41 dB | +3.16 dB |
+| -6 | -0.2 % (-0.5 to +0.0) | +1.2 | -0.60 dB | +1.93 dB | +1.83 dB |
+| -3 | +0.3 % (+0.0 to +0.9) | +0.4 | -0.20 dB | +0.97 dB | +0.93 dB |
+| +3 | +0.2 % (-0.7 to +1.2) | -0.2 | +0.12 dB | -0.84 dB | -0.77 dB |
+| +6 | -0.3 % (-1.4 to +0.4) | -0.2 | +0.16 dB | -1.68 dB | -1.58 dB |
+| +12 | -0.1 % (-1.0 to +0.5) | -0.3 | +0.23 dB | -2.82 dB | -2.79 dB |
+
+At the same target rate, offset -3 gave about 0.95 dB more in both chroma planes for 0.2 dB less in luma. A positive
+offset gave at most 0.23 dB more in luma on average.
+
 ## 6. Rate control
 
 With `set_cbr` = 1 the encoder aims at a mean bit rate. The controller plans the size of every picture and corrects the QP
@@ -549,15 +616,18 @@ picture, coded or left out, takes `set_mean` bytes away. The plan for a picture 
 `set_idr_target`. It is smaller when pictures before it were too large or the buffer is nearly full, and larger when they
 were too small.
 
+The controller counts both luma and chroma bits. It adjusts the luma QP and keeps the offset from the PPS.
+The limits `set_qp_min` and `set_qp_max` apply to luma. Each row uses the chroma mapping in section 5.
+
 The QP of a row is chosen when all macroblocks before the row but the last four have been counted. With `W_MBS` = 4
 none has been counted for the second row, which therefore has the QP of the first. Inside a picture the stream can
 change the QP only with a macroblock that has coefficients or is Intra 16x16. Until the first such macroblock of a row,
 a decoder keeps the last QP that the stream has given.
 
-Use integer arithmetic and round down except for `T`, which rounds to the nearest integer. For periodic IDR pictures,
-`N` is the positive interval between them. The IDR target is `W` = 4 times the P target. `T` measures a source picture in
-clocks. Computed with it, the inputs are those of the reference model: 12,499 for `set_mean` at 3 Mbit/s, 30 pictures/s and
-100 MHz, where the direct division gives 12,500.
+Use integer arithmetic and round down except for `T`, which rounds to the nearest integer and from a half to the even
+one. For periodic IDR pictures, `N` is the positive interval between them. The IDR target is `W` = 4 times the P target.
+`T` measures a source picture in clocks. Computed with it, the inputs are those of the reference model: 12,499 for
+`set_mean` at 3 Mbit/s, 30 pictures/s and 100 MHz, where the direct division gives 12,500.
 
 ```
 T              = clock frequency / pictures per second
@@ -591,14 +661,19 @@ Rules and limits:
 - To allow the full IDR target in an empty buffer, reserve at least 1.5 times `set_idr_target` in `set_buf`.
   With `W` = 4 the five-picture buffer falls short for `N` above 15, apart from rounding. Six pictures suffice for
   every interval. Bytes already in the buffer reduce the room further.
+- When less than a quarter of the virtual buffer remains during a picture, the controller raises the QP by 4 from row to
+  row. The lowest rows of a large picture then become coarser. With `set_p_target` = `set_mean`, as for refresh without
+  periodic IDR pictures, an excess from earlier pictures can stay in the buffer. In our 60-second camera recording at 4
+  Mbit/s with refresh, the buffer of 6 x `set_mean` was 59 % full in the median of one sample a second, and 1.3 % of the
+  rows had `set_qp_max`. In 600 seconds with version 1.1.0, 0.3 % had it.
 - A change of the rate needs neither `rc_reset` nor an IDR picture.
 - The controller starts anew by itself after a reset and after a picture with constant QP. The next picture then starts with
   the QP `qp`, limited to `set_qp_min` and `set_qp_max`, and the controller corrects it from row to row.
 - The rate can stay below the target. When a scene is simple, the QP reaches `set_qp_min` and the pictures need fewer bytes
   than planned. No filler data are written.
-- The rate can exceed the target. When the QP is at `set_qp_max`, the encoder cannot save more. `st_rows_at_max` and
-  `st_overflow` count this. The encoder never leaves out a picture by itself: leave out source pictures when the channel
-  cannot take them.
+- The rate can exceed the target. When the QP is at `set_qp_max`, the encoder cannot save more. `st_rows_at_max` counts
+  the rows at this limit, `st_overflow` the pictures that went over the virtual buffer. The encoder never leaves out a
+  picture by itself: leave out source pictures when the channel cannot take them.
 - `set_buf` controls the encoder's virtual buffer. The decoder has its own buffer. The stream carries no buffer model.
   Check the Level 3.1 limits for VCL data and total picture size in section 1 separately.
 
@@ -657,14 +732,14 @@ responses at a time, and 16 more can queue in the encoder before it pauses.
 
 | Quantity | Value | Condition |
 |---|---:|---|
-| LUTs | 18,697 | 1 |
-| of these LUT RAM | 1,839 | 1 |
-| Flip-flops | 18,253 | 1 |
+| LUTs | 18,861 | 1 |
+| of these used as memory, 90 of them as shift registers | 1,839 | 1 |
+| Flip-flops | 18,286 | 1 |
 | Block RAM tiles of 36 Kbit | 54.5 | 1 |
 | DSP blocks | 4 | 1 |
-| Setup and hold slack at 100 MHz | +0.383 ns, +0.012 ns | 1 |
-| With the AXI4 port, in addition | 370 LUTs, 199 flip-flops | 2 |
-| Setup and hold slack with the AXI4 port | +0.439 ns, +0.023 ns | 2 |
+| Setup and hold slack at 100 MHz | +0.346 ns, +0.022 ns | 1 |
+| With the AXI4 port, in addition | 367 LUTs, 199 flip-flops | 2 |
+| Setup and hold slack with the AXI4 port | +0.480 ns, +0.019 ns | 2 |
 | Slowest picture | 2,433,401 clocks | 3 |
 | Mean of the pictures | 2,404,854 clocks | 3 |
 | First IDR picture | 2,055,226 clocks | 3 |
@@ -673,9 +748,10 @@ responses at a time, and 16 more can queue in the encoder before it pauses.
 1. `h264_enc_720p` for 1280x720, alone in an Artix-7 `xc7a100tcsg324-1` (speed grade -1), placed and routed out of context
    by `syn/build.tcl` with `route=1` in Vivado 2025.2.1.
 2. The difference between `h264_enc_720p_axi4`, built by the same script with `axi_clk` at 142.9 MHz (`axi_period=7.0`),
-   and note 1. No block RAM, no DSP.
-3. Simulation: 20 pictures 1280x720 of a natural sequence, QP 30, two IDR pictures, a memory with the recorded latency of a
-   DDR3 controller, a source and a sink that never pause. A picture counts from its first input beat to `picture_done`.
+   and note 1. It needs no additional block RAM and no additional DSP block.
+3. We simulated 20 pictures of a natural 1280x720 sequence at QP 30 with offset 0, including two IDR pictures.
+   The memory used the recorded latency of a DDR3 controller. The source and sink never paused.
+   A picture counts from its first input beat to `picture_done`.
    1/30 s has 3,333,333 clocks.
 
 The number of clocks depends on the content, on the memory and on the pauses of source and sink. More detail in the
@@ -683,7 +759,11 @@ picture, a lower QP and a slower memory raise it. There is no proven upper limit
 `picture_cycles`.
 
 With the package bench (`lat` = 20, `stall` = 0), the slowest picture of the sequence in note 3 took 2,428,857
-clocks in both runs. One used slices of 5 rows, refresh of 3 rows and dropping. The other disabled all three.
+clocks in both runs. One used slices of 5 rows, refresh of 3 rows, dropping and offset -6. The other used none of them.
+
+With chroma QP offset -12 the slowest picture of this sequence also took 2,428,857 clocks, although the stream grew from
+565,849 to 1,226,484 bytes. The largest number in ten settings of two natural sequences was 2,429,199 clocks, at QP 10,
+with offset 0 and with offset -6.
 
 The slack is that of one build. Many paths of the encoder end close to 10 ns on this speed grade, and builds of the same
 function have differed by some tenths of a nanosecond. The tools stop improving when the slack is zero, so ask for a little
@@ -701,9 +781,11 @@ on a laptop.
 
 ```sh
 python3 -m pip install ./model
-h264-model --size 1280x720 --frames 10 --qp 30 --idr-period 10 in.yuv out.264 --recon rec.yuv
-h264-model --size 1280x720 --bitrate 4M --fps 30 --idr-period 10 in.yuv out.264
+h264-model --size 1280x720 --frames 10 --qp 30 --chroma-qp-offset -6 --idr-period 10 in.yuv cqp.264 --recon rec.yuv
+h264-model --size 1280x720 --bitrate 4M --fps 30 --idr-period 10 in.yuv rate.264
 ```
+
+Use `--chroma-qp-offset` for a signed offset from -12 to 12. The default is 0. The limits in section 5 apply.
 
 Without the installation, `python3 -m h264_model` in the directory `model` is the same command.
 
@@ -723,7 +805,7 @@ from h264_model import encode_sequence
 y = np.full((80, 128), 100, dtype=np.uint8)              # rows, columns
 c = np.full((40, 64), 128, dtype=np.uint8)
 frames = [(y, c, c), (y + 1, c, c), (y + 2, c, c)]       # Y, Cb, Cr of every picture
-result = encode_sequence(frames, qp=30, idr_period=10)
+result = encode_sequence(frames, qp=30, idr_period=10, chroma_qp_offset=-6)
 
 result.stream              # all bytes
 result.pictures[1]         # the bytes of the second picture
@@ -743,9 +825,14 @@ result = encode_pictures(frames, requests)
 ```
 
 A request has the fields `frame_is_p`, `frame_num`, `idr_pic_id`, `qp`, `rate` (`None`: constant QP), `frame_gap`,
-`rc_reset`, `slice_rows`, `refresh_rows` and `drop`; section 4 describes the ports of the same names, the last three with
-`frame_` in front. The model takes a new `qp` and `rc_reset` only with an IDR picture; the hardware takes `rc_reset` with a P
-picture, too. For a sequence with one IDR picture and no planned end, call `rate_settings` with `idr_period` = 0:
+`rc_reset`, `slice_rows`, `refresh_rows`, `drop` and `chroma_qp_offset`. Add `frame_` to the last four names for the
+ports in section 4.
+
+`encode_sequence` accepts `chroma_qp_offset` from -12 to 12. `PictureRequest` and `picture_requests` accept the
+full signed port range, -16 to 15. All default to 0. The model limits and applies the offset as in section 5.
+
+The model accepts a change of `qp` or a pulse of `rc_reset` only on an IDR picture. The hardware also accepts
+`rc_reset` on a P picture. For one IDR picture and no planned end, call `rate_settings` with `idr_period` = 0.
 `set_p_target` is then `set_mean`, and `set_idr_target` four times as much.
 
 ### Where a decision is made
@@ -753,6 +840,7 @@ picture, too. For a sequence with one IDR picture and no planned end, call `rate
 | File in `model/h264_model/` | Content |
 |---|---|
 | `sequence.py`, `picture.py` | pictures one after the other; the macroblocks of one picture |
+| `quantisation.py` | limits on the offset and the mapping to chroma QP |
 | `rows.py` | where slices begin, and the refreshed band |
 | `intra_decision.py`, `intra_prediction.py` | choice of the intra modes; the predictions of the standard |
 | `motion_search.py`, `motion_vectors.py` | search for the motion vector; the predicted vectors |
@@ -763,18 +851,20 @@ picture, too. For a sequence with one IDR picture and no planned end, call `rate
 | `rate_control.py` | the rate control |
 
 `python3 -m pytest model/tests` runs the unit tests of the model (`pip install "./model[test]"` installs pytest).
+The tests that decode a stream use `ffmpeg`. Without that program on the `PATH` they are skipped.
 
 ## 10. Verify an integration
 
-1. Run the simulation of this package first: `make -C sim`. It shows that your tools take the source code.
+1. Run `make -C sim`. It shows that your tools take the source code.
+   Expect eight lines beginning with `TEST PASS`, four for each top level module.
    `sim/tb_h264_enc_720p.sv` is also an example for every handshake.
 2. The bytes of the stream do not depend on time. Latency, pauses and clock frequencies change when a byte comes, never
    its value. So for the same pictures, types, numbers and settings your design must produce exactly the stream of the
    reference model.
 3. In a simulation of your design, use the parameters `W_MBS` = 8 and `H_MBS` = 5, send the six pictures of
    `sim/vectors/cqp_128x80.yuv` with QP 30, make pictures 0 and 3 IDR pictures with `idr_pic_id` 0 and 1, and compare with
-   `sim/vectors/cqp_128x80.264`. The other two vectors change settings between pictures; their `.txt` files have the values.
-   `sim/make_vectors.py` shows how to make vectors of your own.
+   `sim/vectors/cqp_128x80.264`. Use offset 0. The `.txt` files give the settings for each picture.
+   `sim/make_vectors.py` shows how to make vectors of your own. They cannot contain `rc_reset`; the script refuses it.
 4. Do not switch off the assertions of the simulator, and do not define `SYNTHESIS`, which leaves most of them out. The
    source code has checks that stop the simulation when the memory breaks certain rules, for example with an answer
    that was not asked for.
@@ -783,6 +873,12 @@ picture, too. For a sequence with one IDR picture and no planned end, call `rate
 6. In hardware, store `fault_vec` and `axi_fault`, count the pulses of `picture_done` and the transfers with `m_tlast`
    (`m_tvalid`, `m_tready` and `m_tlast` high), and watch `picture_cycles`. A decoder must take the stream without an
    error message.
+
+Each top level module runs four 128x80 vectors. `cqp_128x80` uses constant QP. `rc_128x80` changes the bit rate and
+leaves out two source pictures. `refresh_128x80` combines slices, refresh and dropping with rate control. `chroma_128x80`
+uses QP 16 and offsets -12, +11 and -3 on IDR pictures 0, 2 and 4. Each following P picture keeps the offset of its IDR
+picture, although its request has another value. Then a refresh cycle starts with an offset of its own, an IDR picture at
+QP 10 has its offset limited, and the last picture has rows with different QPs under rate control.
 
 Simulators: this release has been simulated with Verilator 5.054 and with Vivado's simulator 2025.2.1 (`sim/xsim.sh`).
 Icarus Verilog 13.0 does not take the source code.
@@ -809,7 +905,8 @@ Use `make -C sim clean` to remove the builds.
 | `cavlc_block_gen` | Blocks from `cavlc.write_block` with overlapping input and output |
 | `cavlc_merge64` | Concatenated input bits split into bytes and a final partial write |
 | `mb_entropy_coder` | Data from `macroblock_syntax.Slice`, first-row counts, skip runs, header and residual lengths |
-| `sps_rom`, `pps_rom` | Payloads from `parameter_sets` for three picture sizes and all initial QPs |
+| `sps_rom` | SPS payloads from `parameter_sets.sps` for three picture sizes |
+| `pps_rom` | PPS payloads from `parameter_sets.pps` for every QP from 0 to 51 and every offset from -12 to 12 |
 | `slice_header_writer` | IDR and P bits from `slice_header.slice_header`, addresses, filter settings and timing |
 | `slice_rows` | Row flags, refresh cycles and recovery counts from `rows.PictureRows` at heights of 3, 45 and 68 rows |
 | `nal_packetizer` | Escaped payload and input consumption from `bitstream.nal` |
@@ -817,7 +914,7 @@ Use `make -C sim clean` to remove the builds.
 | `xform_rc` | Row data from `transform`, rounding, tags and early notice |
 | `quant_lanes` | All QPs and scaling operations from `quantisation` |
 | `qlevel_bank` | Two Python memories with lane masks, handoffs and ownership checks |
-| `resid_stream` | Level addresses, masked inter luma and pixels from `macroblock`, `transform` and `quantisation` |
+| `resid_stream` | Levels and pixels including masked inter luma and chroma DC levels of ±2040 at chroma QP 4 |
 | `ring_builder` | Neighbour samples from `Edges.surround` and the model's ring positions |
 | `eval_lanes` with `eval_engine` | `intra_decision.choose` for modes and SAD, `selected4` for rebuilt rows |
 | `intra_predictor` | Luma and chroma rows from `intra_prediction.Edges` under backpressure |
@@ -836,7 +933,7 @@ Use `make -C sim clean` to remove the builds.
 | `inter_pred_store` | Both slots of a synchronous memory replayed under backpressure |
 | `p16_subpel_search` with `subpel_ctrl` and `subpel_fetch` | `search` with and without limits, SAD and 96 words |
 | `deblock_edge_pipe` | Luma and chroma lines from `deblocking._filter` for all strengths and QPs |
-| `deblock_stream` with `deblock_engine` and `deblock_filter_ctrl` | All `deblock` samples with optional top filtering |
+| `deblock_stream` with `deblock_engine` and `deblock_filter_ctrl` | `deblock` samples, chroma offsets and top edges |
 | `ring_ram` | Bank boundaries, held reads and simultaneous reads and writes |
 | `reg_slice2` | Two-word queue through stalls and simultaneous transfers |
 | `axi_async_fifo` | Word order and two-edge visibility at four clock ratios |
