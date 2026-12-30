@@ -8,6 +8,7 @@ gaps in the source, edit the list from picture_requests and call encode_pictures
 """
 
 from collections.abc import Iterable, Iterator, Sized
+from dataclasses import replace
 from fractions import Fraction
 from numbers import Integral
 from pathlib import Path
@@ -20,6 +21,7 @@ from .rows import check_rows
 from .sequence import PictureRequest, SequenceResult, check_size, encode_pictures
 
 Frequency = int | float | Fraction
+PAYBACK_PICTURES = 96
 
 
 def _period(idr_period: int) -> int:
@@ -75,6 +77,12 @@ def rate_settings(
     mean = int(bits) * cycles // (8 * int(clock))
     p = mean * idr_period // (idr_period + 3) if idr_period else mean
     return RateSettings(mean, p, 4 * p, 5 * mean, qp_min, qp_max)
+
+
+def payback_settings(rate: RateSettings) -> RateSettings:
+    """Lower the P target to spread the extra IDR bytes over 96 P pictures."""
+    excess = max(0, int(rate.idr_target) - int(rate.mean))
+    return replace(rate, p_target=max(0, int(rate.p_target) - excess // PAYBACK_PICTURES))
 
 
 def _schedule(idr_period: int | None, refresh_rows: int) -> int:
@@ -145,7 +153,8 @@ def encode_sequence(
     Set drop to remove sparse unit levels from inter luma.
     The default IDR period is ten, or zero with refresh. Zero schedules
     one IDR and budgets for a continuous stream with refresh or for the
-    clip length without it.
+    clip length without it. With a continuous budget, the first 96 P
+    pictures pay back the extra bytes of the IDR picture.
     """
     if not isinstance(frames, Iterable):
         raise ValueError("frames must be an iterable of Y, Cb, Cr pictures")
@@ -190,11 +199,16 @@ def video_requests(
     check_rows(slice_rows, refresh_rows)
     idr_period = _schedule(idr_period, refresh_rows)
     _limits(qp_min, qp_max)
+    period = idr_period if refresh_rows else idr_period or count
     rate = None
     if bitrate is not None:
-        period = idr_period if refresh_rows else idr_period or count
         rate = rate_settings(bitrate, fps, period, clock_hz, qp_min, qp_max)
-    return picture_requests(count, qp, idr_period, rate, slice_rows, refresh_rows, drop, chroma_qp_offset)
+    requests = picture_requests(count, qp, idr_period, rate, slice_rows, refresh_rows, drop, chroma_qp_offset)
+    if rate is not None and period == 0:
+        reduced = payback_settings(rate)
+        for i in range(1, min(len(requests), PAYBACK_PICTURES + 1)):
+            requests[i] = replace(requests[i], rate=reduced)
+    return requests
 
 
 class RawVideo:

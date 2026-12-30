@@ -17,6 +17,7 @@ from h264_model import (
     RateSettings,
     encode_pictures,
     encode_sequence,
+    payback_settings,
     picture_requests,
     rate_settings,
 )
@@ -144,6 +145,28 @@ def test_geometry_and_plane_errors() -> None:
 
 def test_narrow_rate_period() -> None:
     assert rate_settings(4_000_000, idr_period=np.int16(10)) == RateSettings(16666, 12820, 51280, 83330)
+
+
+def test_payback_settings() -> None:
+    rate = rate_settings(4_000_000, fps=30, idr_period=0, clock_hz=100_000_000)
+    assert rate == RateSettings(16666, 16666, 66664, 83330)
+    # The IDR target is 49,998 bytes above the mean: 520 for each of 96 P pictures and 78 left over.
+    assert payback_settings(rate) == RateSettings(16666, 16146, 66664, 83330)
+    custom = RateSettings(100, 80, 292, 600, 23, 41)
+    assert payback_settings(custom) == RateSettings(100, 78, 292, 600, 23, 41)
+
+
+@pytest.mark.parametrize(
+    ("rate", "p_target"),
+    [
+        (RateSettings(500, 300, 100, 2500), 300),
+        (RateSettings(np.uint16(500), 300, np.uint16(100), 2500), 300),
+        (RateSettings(500, 0, 2000, 2500), 0),
+        (RateSettings(500, 3, 2000, 2500), 0),
+    ],
+)
+def test_payback_limits(rate: RateSettings, p_target: int) -> None:
+    assert payback_settings(rate) == RateSettings(500, p_target, int(rate.idr_target), 2500)
 
 
 def test_narrow_request_period() -> None:

@@ -9,7 +9,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from h264_model import PictureRequest, encode_pictures, encode_sequence, picture_requests, rate_settings
+from h264_model import (
+    PictureRequest,
+    RateSettings,
+    encode_pictures,
+    encode_sequence,
+    payback_settings,
+    picture_requests,
+    rate_settings,
+)
 from h264_model.cli import main
 from h264_model.interpolation import Reference
 from h264_model.intra_decision import Planes, Position
@@ -234,17 +242,49 @@ def test_row_input_range(name: str, value: float) -> None:
 
 def test_refresh_schedule_and_rate() -> None:
     requests = video_requests(18, 30, None, 240_000, 30, 100_000_000, 20, 44, 1, 2)
-    assert requests == picture_requests(18, 30, 0, rate_settings(240_000, idr_period=0), 1, 2)
+    rate = rate_settings(240_000, idr_period=0)
+    expected = picture_requests(18, 30, 0, rate, 1, 2)
+    paying = payback_settings(rate)
+    assert (rate.p_target, paying.p_target) == (999, 968)
+    assert requests == [expected[0], *(replace(r, rate=paying) for r in expected[1:])]
     assert all(r.frame_is_p for r in requests[1:])
     assert requests[-1].frame_num == 1
     assert not picture_requests(11)[10].frame_is_p
 
 
-def test_command_with_refresh(tmp_path: Path) -> None:
+def _requests(count: int, period: int | None, bitrate: int | None, refresh: int) -> list[PictureRequest]:
+    return video_requests(count, 30, period, bitrate, 30, 100_000_000, 20, 44, 3, refresh)
+
+
+def test_payback_schedule() -> None:
+    full = RateSettings(16666, 16666, 66664, 83330)
+    paying = RateSettings(16666, 16146, 66664, 83330)
+    requests = _requests(100, 0, 4_000_000, 3)
+    assert [r.rate for r in requests] == [full] + [paying] * 96 + [full] * 3
+    assert 0 <= (full.idr_target - full.mean) - 96 * (full.p_target - paying.p_target) < 96
+    for count in (1, 2, 96, 97):
+        assert _requests(count, None, 4_000_000, 3) == requests[:count]
+
+
+@pytest.mark.parametrize(
+    ("period", "bitrate", "refresh"), [(0, 4_000_000, 0), (16, 4_000_000, 3), (0, None, 3)]
+)
+def test_schedules_without_payback(period: int, bitrate: int | None, refresh: int) -> None:
+    rate = rate_settings(bitrate, idr_period=period or 100) if bitrate else None
+    assert _requests(100, period, bitrate, refresh) == picture_requests(100, 30, period, rate, 3, refresh)
+
+
+def test_command_with_refresh(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     raw = tmp_path / "source.yuv"
     out = tmp_path / "out.264"
     raw.write_bytes(b"".join(p.tobytes() for p in _gray()) * 3)
     args = ["--size", "64x112", "--slice-rows", "3", "--refresh-rows", "2", "--bitrate", "240k"]
     assert main([*args, str(raw), str(out)]) == 0
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        "set_mean 999, set_p_target 999, set_idr_target 3996, set_buf 4995, set_qp_min 20, set_qp_max 44",
+        "set_p_target 968 in P pictures 1 to 2",
+    ]
     expected = encode_sequence([_gray()] * 3, slice_rows=3, refresh_rows=2, bitrate=240_000)
     assert out.read_bytes() == expected.stream
+    assert main([*args, "--frames", "1", str(raw), str(out)]) == 0
+    assert capsys.readouterr().out.count("set_p_target") == 1

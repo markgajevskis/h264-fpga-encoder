@@ -1,5 +1,53 @@
 # Release notes
 
+## 1.3.0 (2026-12-30)
+
+This version improves rate control for streams with intra refresh, one IDR picture and no planned end. The target of
+the IDR picture is four times the mean. Without periodic IDR pictures nothing made up for that, and the virtual buffer
+could stay about half full. The host can now lower `set_p_target` for 96 P pictures after each IDR picture and so pay
+the difference back. Section 6 of `USER_GUIDE.md` gives the rule, an example and measurements. The gain is room in the
+buffer and less delay, not a better picture in general.
+
+**The hardware is that of 1.2.0.** In the source files of the encoder only the version number in a comment differs.
+
+The model follows the rule by itself in `encode_sequence` and on the command line when a bit rate is set, refresh is on
+and the IDR period is 0, which is the default with refresh. In this case its streams can differ from those of
+1.2.0. The command has no option to switch it off. In Python, `encode_pictures` with the list from `picture_requests`
+keeps the P target you give it. The function `payback_settings` returns the lowered target for schedules of your own.
+`rate_settings`, `picture_requests` and the four test vectors are as before.
+
+**To move from 1.2.0**, there is nothing to connect. The rule is optional for a host. The inputs of the rate control
+and the rate control itself are the same in 1.1.0 and 1.2.0, so it can be used there too.
+
+### Tested
+
+- **Hardware against 1.2.0.** We compared the source files as text and both top level modules after elaboration. They
+  describe the same circuit, so its size, timing and test results hold for 1.3.0. Section 8 of `USER_GUIDE.md` has the
+  figures. We did not repeat synthesis, placement and routing, the netlist simulation, the simulations of the hardware
+  at 1280x720 and the colour bars on the board.
+- **Changing rate settings.** 600 random sequences with 4,200 pictures went through `h264_enc_720p` at 64x48 and 96x48
+  in simulation. Every picture request could carry other rate settings, also on P pictures and next to omitted
+  pictures, some at the limits of the ports. Two more runs follow section 6: a second IDR picture while the count is
+  running, and a rate that is halved and doubled again. Stream and reconstruction equal the model, and FFmpeg gives the
+  same samples.
+- **The rule in the model.** Section 6 of `USER_GUIDE.md` has the results of 20 runs at 1280x720.
+- **Model against 1.2.0.** In 48 combinations of IDR period, refresh, bit rate and dropping with an offset, 40 streams
+  are the same. The other 8 are those that the rule is for.
+- **Repeated from 1.2.0**, all passed: the four package vectors in Verilator and in Vivado's simulator, latencies,
+  pauses and resets, picture sizes, pairs of QP and offset, lost slices, the 56 tests of single modules.
+- **On a board.** Two camera recordings of 60 seconds at 4 Mbit/s with the design of 1.2.0, one with the rule and one
+  without. The board coded all 1,799 pictures of each. We cut off the last picture, because a recording can end inside
+  it, and FFmpeg decoded the other 1,798 without errors. Section 6 of `USER_GUIDE.md` compares the two.
+
+### Not tested
+
+- `h264_enc_720p_axi4` has not run on a board.
+- One pair of camera recordings with different starts does not show how much of the difference is due to the rule.
+- We tested the rule with the hardware of this version only, not with 1.1.0.
+- We decoded only with FFmpeg and did not use a conformance checker. The encoder does not enforce the limit of 3200 bits
+  per macroblock. Section 1 of `USER_GUIDE.md` gives examples.
+- We used only Verilator and Vivado's simulator and targeted only Artix-7.
+
 ## 1.2.0 (2026-12-29)
 
 Both top level modules take a signed 5-bit input, `frame_chroma_qp_offset`. It sets one QP offset for Cb and Cr.

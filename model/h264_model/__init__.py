@@ -5,7 +5,7 @@
 
 from .rate_control import RateSettings
 from .sequence import PictureRequest, SequenceResult, encode_pictures
-from .video import encode_sequence, picture_requests, rate_settings
+from .video import encode_sequence, payback_settings, picture_requests, rate_settings
 
 __all__ = [
     "PictureRequest",
@@ -13,6 +13,7 @@ __all__ = [
     "SequenceResult",
     "encode_pictures",
     "encode_sequence",
+    "payback_settings",
     "picture_requests",
     "rate_settings",
 ]

@@ -518,7 +518,8 @@ pictures, rounded up. At 1280x720 with R = 3 that is 15 pictures, half a second 
 
 The model coded four 352x288 clips (18 rows) at 30 pictures/s with targets of 1200, 1500, 600 and 250 kbit/s,
 respectively, and QP limits of 20 and 44. Each run coded 50 pictures. We compared periodic IDR pictures with one
-initial IDR and refresh at the same target. The ranges below use pictures 10 to 49, excluding the initial IDR.
+initial IDR and refresh at the same target. The runs with refresh kept `set_p_target` at `set_mean`, without the
+payback of section 6. The ranges below use pictures 10 to 49, excluding the initial IDR.
 The size ratio divides the largest picture by the mean bytes per picture allowed by the target rate.
 
 | Schedule | Largest picture / target mean | Mean luma PSNR difference from IDR every 10 pictures |
@@ -639,10 +640,6 @@ set_qp_min     = 20
 set_qp_max     = 44
 ```
 
-For one IDR picture with no planned end, use `set_p_target = set_mean` and `set_idr_target = 4 x set_mean`.
-The model uses these targets when you pass `idr_period=0` to `rate_settings`. Its default buffer of 5 x `set_mean`
-limits the first IDR budget to 3 x `set_mean`. Use `set_buf = 6 x set_mean` to allow the full first IDR target.
-
 Example: 4 Mbit/s at 30 pictures/s and 100 MHz, one IDR picture every 10 pictures.
 
 | Input | Calculation | Value |
@@ -655,17 +652,79 @@ Example: 4 Mbit/s at 30 pictures/s and 100 MHz, one IDR picture every 10 picture
 The function `rate_settings` of the reference model computes them, section 9:
 `rate_settings(4_000_000, fps=30, idr_period=10, clock_hz=100_000_000)`.
 
+For one IDR picture with no planned end, start with `set_p_target = set_mean` and `set_idr_target = 4 x set_mean`.
+The model gives these values for `idr_period=0` in `rate_settings`. Its default buffer of 5 x `set_mean`
+limits the first IDR budget to 3 x `set_mean`. Use `set_buf = 6 x set_mean` to allow the full first IDR target.
+
+With these targets nothing makes up for the larger target of the IDR picture, and the virtual buffer can stay about
+half full. Lower the P target for 96 P pictures to pay the difference back. Use signed integers and round the division
+down. Here `P` is the usual P target.
+
+```
+cut          = max(0, set_idr_target - set_mean) / 96
+set_p_target = max(0, P - cut)
+```
+
+At 4 Mbit/s, 30 pictures/s and 100 MHz, `T` is 3,333,333 clocks. The mean is 16,666 bytes and the IDR target
+is 66,664. The difference of 49,998 bytes gives a cut of 520 bytes, with 78 left over. Use 16,146 bytes for pictures
+1 to 96 and 16,666 from picture 97 on.
+
+- Every IDR picture adds 96 cuts of the size calculated for it, also one that a receiver has requested. Use the cuts up
+  in this order, one for each accepted P picture. Then go back to `P`. If the rate has stayed the same, this means: add
+  96 to the count still left.
+- If the rate changes, take the cuts still left from the `P` of the present rate. They keep their size.
+- A picture that is left out uses no cut.
+- When the controller starts anew, its buffer is empty. Drop the cuts still left. An IDR picture that starts it adds its
+  96 as usual.
+- Change only the P target, not the IDR target. This needs neither `rc_reset` nor an IDR picture.
+- With periodic IDR pictures the formula with `N` already contains the difference. Leave the P target alone.
+
+Apart from rounding and the limit at 0, the cuts pay back the planned difference. The real size of the pictures, and
+with it the level of the buffer, depends on the scene.
+
+We measured the effect in the model on seven clips of 1280x720, 300 pictures each: five natural scenes and two clips
+joined from them. The runs used three rows of refresh, `set_buf = 6 x set_mean` and the bit rates of constant QP 30 and
+36. Of the 20 runs 14 had one IDR picture and a constant rate, three had a second IDR picture at picture 150, and three
+had half the rate for 100 pictures from picture 100 on.
+
+| Measure | Without payback | With payback |
+|---|---:|---:|
+| Rows at which the buffer was nearly full (`st_guard`), from picture 30 on | 9,204 | 858 |
+| Rows with `set_qp_max`, from picture 30 on | 19,602 | 16,143 |
+| Time to drain the virtual buffer at the target rate, median | 82 ms | 30 ms |
+| Largest difference from the target rate over a whole run | 1.5 % | 0.6 % |
+
+The gain is room in the buffer and, on a channel with the target rate, less delay. It is not a better picture in
+general. In the 14 runs with one IDR picture and a constant rate, luma PSNR corrected to equal rate changed by -0.07 to
++0.08 dB, in the mean by 0.00 dB. From picture 30 on, slightly more of their rows had `set_qp_max`, 12,993 instead of
+12,430. In the three runs with a second IDR picture PSNR rose by 0.20 dB in the mean.
+
+On our camera board we made two recordings of 60 seconds at 4 Mbit/s with a buffer of 6 x `set_mean`, one with payback
+and one without. They did not start alike. The one with payback followed another IDR picture by about a second, and we
+estimate that its buffer already held 1.8 x `set_mean`. Its host planned 192 cuts of the P target, 96 for each of the two
+IDR pictures, and asked for the usual P target again after 197 coded pictures. The other recording began with an empty
+buffer.
+
+| Measure | Without payback | With payback |
+|---|---:|---:|
+| Level of the buffer after three seconds, median of one sample a second | 3.2 x `set_mean` | 1.6 x `set_mean` |
+| `st_guard` and `st_rows_at_max`, first three seconds | 0 and 0 | 124 and 52 |
+| `st_guard` and `st_rows_at_max`, after that | 60 and 20 | 0 and 0 |
+
+The scene was the same, but its motion was not. Two recordings cannot show how much of the difference is due to payback.
+
 Rules and limits:
 
 - The controller has been tuned and tested with `W` = 4 and a buffer of 5 pictures.
 - To allow the full IDR target in an empty buffer, reserve at least 1.5 times `set_idr_target` in `set_buf`.
   With `W` = 4 the five-picture buffer falls short for `N` above 15, apart from rounding. Six pictures suffice for
   every interval. Bytes already in the buffer reduce the room further.
-- When less than a quarter of the virtual buffer remains during a picture, the controller raises the QP by 4 from row to
-  row. The lowest rows of a large picture then become coarser. With `set_p_target` = `set_mean`, as for refresh without
-  periodic IDR pictures, an excess from earlier pictures can stay in the buffer. In our 60-second camera recording at 4
-  Mbit/s with refresh, the buffer of 6 x `set_mean` was 59 % full in the median of one sample a second, and 1.3 % of the
-  rows had `set_qp_max`. In 600 seconds with version 1.1.0, 0.3 % had it.
+- When less than a quarter of the virtual buffer remains during a picture, the controller raises the QP by 4 from row
+  to row, at most to `set_qp_max`. The lowest rows of a large picture then become coarser. If the host keeps
+  `set_p_target` at `set_mean` without payback, an excess can stay in the buffer. An earlier camera recording shows how
+  far this can go: 60 seconds at 4 Mbit/s with version 1.2.0, refresh and an offset of -3. The buffer of 6 x `set_mean`
+  was 59 % full in the median of one sample a second, and 1.3 % of the rows had `set_qp_max`. In 600 seconds with
+  version 1.1.0, 0.3 % had it.
 - A change of the rate needs neither `rc_reset` nor an IDR picture.
 - The controller starts anew by itself after a reset and after a picture with constant QP. The next picture then starts with
   the QP `qp`, limited to `set_qp_min` and `set_qp_max`, and the controller corrects it from row to row.
@@ -792,9 +851,12 @@ Without the installation, `python3 -m h264_model` in the directory `model` is th
 `in.yuv` has the planes Y, Cb, Cr of every picture (I420) without gaps. `rec.yuv` has the reconstruction in the same
 form: the expected content of the memory banks. The command counts `idr_pic_id` 0, 1, 2 and so on, modulo 16. With
 `--bitrate` it uses the settings of section 6 and prints them, for a clock of 100 MHz or that of `--clk`; a rate such
-as `--fps 30000/1001` is allowed. `--idr-period 0` gives one initial IDR. Without refresh the command uses the clip
-length for `N` in section 6. With refresh it uses the targets for no planned end. The default period is 10 without
-refresh and 0 with refresh. `h264-model --help` lists all options.
+as `--fps 30000/1001` is allowed. `h264-model --help` lists all options.
+
+The default IDR period is 10 without refresh and 0 with refresh. `--idr-period 0` gives one initial IDR.
+With this period and rate control, the command uses the clip length for `N` without refresh. With refresh
+it plans for no end and lowers the P target for the first 96 P pictures or until the clip ends. If this target
+differs, the command prints it below the usual settings.
 
 ### In Python
 
@@ -832,8 +894,26 @@ ports in section 4.
 full signed port range, -16 to 15. All default to 0. The model limits and applies the offset as in section 5.
 
 The model accepts a change of `qp` or a pulse of `rc_reset` only on an IDR picture. The hardware also accepts
-`rc_reset` on a P picture. For one IDR picture and no planned end, call `rate_settings` with `idr_period` = 0.
-`set_p_target` is then `set_mean`, and `set_idr_target` four times as much.
+`rc_reset` on a P picture.
+
+`encode_sequence` uses the same schedule and targets as the command line. For your own schedule with no planned
+end, call `rate_settings` with `idr_period` = 0. The result has the mean as its P target and four times the mean as its
+IDR target. `picture_requests` uses the rate you give it for every picture. The function `payback_settings` returns
+the same settings with the P target lowered by one cut of section 6:
+
+```python
+from h264_model import payback_settings
+
+rate = rate_settings(500_000, fps=30, idr_period=0)
+requests = picture_requests(len(frames), qp=30, idr_period=0, rate=rate, refresh_rows=1)
+for i in range(1, min(len(requests), 97)):
+    requests[i] = replace(requests[i], rate=payback_settings(rate))
+result = encode_pictures(frames, requests)
+```
+
+After a change of the rate do not call it with the current settings, because the cuts keep their size. Take
+`cut = max(0, int(rate.idr_target) - int(rate.mean)) // 96` from the settings `rate` of the IDR picture. As long as cuts
+are left, use `replace(current, p_target=max(0, int(current.p_target) - cut))` with the current settings `current`.
 
 ### Where a decision is made
 

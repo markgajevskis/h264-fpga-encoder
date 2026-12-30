@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // h264_enc_720p_axi4 encodes 8-bit 4:2:0 video using an AXI4 master for reference pictures.
-// Version 1.2.0
+// Version 1.3.0
 //
 // Each request sets slice spacing, refresh rows and whether to drop sparse inter luma levels.
 // An IDR or refresh cycle start also sets the chroma QP offset until the next PPS.

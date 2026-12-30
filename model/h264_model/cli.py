@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .intra_decision import Planes
 from .sequence import encode_pictures
-from .video import RawVideo, video_requests
+from .video import PAYBACK_PICTURES, RawVideo, video_requests
 
 
 def _size(text: str) -> tuple[int, int]:
@@ -121,6 +121,10 @@ def main(argv: list[str] | None = None) -> int:
             f"set_mean {rate.mean}, set_p_target {rate.p_target}, set_idr_target {rate.idr_target}, "
             f"set_buf {rate.buf}, set_qp_min {rate.qp_min}, set_qp_max {rate.qp_max}"
         )
+        first_p = requests[1].rate if n > 1 else None
+        if first_p and first_p.p_target != rate.p_target:
+            count = min(n - 1, PAYBACK_PICTURES)
+            print(f"set_p_target {first_p.p_target} in P pictures 1 to {count}")
     mode = f"{int(args.bitrate)} bit/s" if rate else f"constant QP {args.qp}"
     print(f"wrote {args.output} ({n} pictures {w}x{h}, {len(result.stream)} bytes; {mode})")
     return 0
