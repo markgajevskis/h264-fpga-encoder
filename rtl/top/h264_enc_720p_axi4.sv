@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // h264_enc_720p_axi4 encodes 8-bit 4:2:0 video using an AXI4 master for reference pictures.
-// Version 1.3.0
+// Version 1.4.0
 //
 // Each request sets slice spacing, refresh rows and whether to drop sparse inter luma levels.
 // An IDR or refresh cycle start also sets the chroma QP offset until the next PPS.
@@ -22,7 +22,7 @@
 // encoder limits qp to 10..51. After setting a different qp, request an IDR.
 //
 // Bursts increment in 16-byte beats, start on a beat boundary and stay within one 4 KiB page.
-// Up to eight writes and one read can be outstanding. Honour the write strobes and make
+// Up to 16 writes and eight reads can be outstanding. Honour the write strobes and make
 // written bytes visible to subsequent reads before returning the write response.
 //
 // A nonzero response ID or a response other than OKAY sets axi_fault when consumed on clk.
@@ -34,7 +34,8 @@ module h264_enc_720p_axi4 #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
     parameter logic [27:0] PIC0_BASE = 28'h000_0000,
-    parameter logic [27:0] PIC1_BASE = 28'h020_0000
+    parameter logic [27:0] PIC1_BASE = 28'h020_0000,
+    parameter int CROP_BOTTOM = 0                   // Coded luma lines below the picture, even, 0 to 14.
 ) (
     // Only the m_axi_* channels use axi_clk. Status and both streams use clk.
     input  wire               clk,
@@ -122,7 +123,7 @@ module h264_enc_720p_axi4 #(
     input  wire [1:0]         m_axi_bresp,
     input  wire               m_axi_bvalid,
     output wire               m_axi_bready,
-    // AXI4 read address. Fetch 1..16 beats with ID zero.
+    // AXI4 read address. Fetch one or two beats with ID zero.
     output wire [3:0]         m_axi_arid,
     output wire [27:0]        m_axi_araddr,
     output wire [7:0]         m_axi_arlen,
@@ -165,7 +166,7 @@ module h264_enc_720p_axi4 #(
     wire         mem_rdata_valid, mem_rdata_ready, mem_rlast;
 
     h264_enc_720p #(
-        .W_MBS(W_MBS), .H_MBS(H_MBS), .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE)
+        .W_MBS(W_MBS), .H_MBS(H_MBS), .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE), .CROP_BOTTOM(CROP_BOTTOM)
     ) u_enc (
         .clk(clk), .rst(enc_rst),
         .frame_start(frame_start), .frame_ready(core_frame_ready),

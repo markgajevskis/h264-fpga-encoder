@@ -1,7 +1,7 @@
 # H.264 encoder for FPGAs
 
-A hardware video encoder in SystemVerilog: 1280x720 at 30 pictures/s from one 100 MHz clock, in 18,861 LUTs and 4 DSP blocks
-of an Artix-7.
+This SystemVerilog encoder runs at 1280x720 and 30 pictures/s from one 100 MHz clock on an Artix-7.
+It uses 18,565 LUTs and 4 DSP blocks. On a Kintex-7 at 175 MHz it encodes 1920x1080 at 30 pictures/s.
 
 - H.264 Constrained Baseline: IDR and P pictures, motion vectors in quarter samples, intra 4x4 and 16x16, CAVLC,
   deblocking filter.
@@ -10,7 +10,11 @@ of an Artix-7.
   until the cycle ends or an IDR arrives.
 - AXI4-Stream for the video and for the stream. An external memory holds two pictures; it is connected through a simple burst
   port or an AXI4 master.
-- No vendor primitives. We built the design for Artix-7. We have not tried other devices.
+- The width is a multiple of 32 from 64 to 2,016, the height an even number from 34 to 8,688. A picture can have at
+  most 8,192 macroblocks, counted with a whole last row. At 1920x1080 the encoder fills this row and tells the decoder
+  to cut off eight lines.
+- No vendor primitives. We built the design for Artix-7 and Kintex-7. The AXI4 module ran at 1920x1080 and
+  30 pictures/s on a Kintex-7 with a 175 MHz encoder clock and a 150 MHz memory clock.
 - A reference model in Python writes the same bytes as the hardware. The test bench compares every byte of the stream and
   every sample of the reconstruction with it.
 
@@ -22,19 +26,19 @@ what has been tested and what has not.
 | | This encoder | CAST H264-E-BPS (1) |
 |---|---|---|
 | Licence | Apache 2.0, with source code | commercial |
-| LUTs | 18,861 | 16K |
+| LUTs | 18,565 | 16K |
 | DSP blocks | 4 | 4 |
-| Block RAMs (2) | 54.5 | 18 |
+| Block RAMs (2) | 34.0 | 18 |
 | Tool | Vivado 2025.2.1 | not stated |
 | 1280x720, 30 pictures/s | on Artix-7 | on Artix-7 |
-| 1920x1080, 30 pictures/s | no | on Kintex UltraScale, not on Artix-7 |
+| 1920x1080, 30 pictures/s | on Kintex-7 at 175 MHz | on Kintex UltraScale, not on Artix-7 |
 | Clocks per pixel (3) | 2.6 | 4 |
 | Motion vectors | quarter samples, up to ±16 x ±4 samples before the refinement | quarter samples, -16 to +15.75 |
 | Rate control, deblocking filter, skipped macroblocks | yes | yes |
 | Intra refresh, several slices, coefficient thresholding | yes | yes, partly as options |
 | Separate QP for chroma | one offset for Cb and Cr | yes |
 | Interlaced video, several channels | no | yes, partly as options |
-| Board use | Arty A7-100T with the native module (4) | "multiple times production proven" |
+| Board use | Arty A7-100T and Genesys 2 (4) | "multiple times production proven" |
 
 1. See the CAST [product page](https://www.cast-inc.com/compression/avc-hevc-video-compression/h264-e-bps), the
    data sheet for AMD devices and the
@@ -43,9 +47,13 @@ what has been tested and what has not.
    made with. This project has not measured them, and has not compared the picture quality. CAST and H264-E-BPS are names of
    CAST, Inc., which has no connection with this project.
 2. Ours are tiles of 36 Kbit. CAST gives no unit, and 16 instead of 18 in another place of the data sheet.
+   Our sizes are those for 1280x720 on the Artix-7. For 1920x1080 on the Kintex-7 the same module takes 18,792 LUTs,
+   4 DSP blocks and 43.5 tiles.
 3. Ours is the slowest of 20 simulated pictures at QP 30. CAST does not say how its figure was found. A lower number
    allows a slower clock.
-4. The board used the burst port of `h264_enc_720p`. The AXI4 module has never run on a board.
+4. The Arty A7-100T used the burst port of `h264_enc_720p`. On the Genesys 2 we ran `h264_enc_720p_axi4`
+   at 1920x1080 with `clk` at 175 MHz and `axi_clk` at 150 MHz. The pictures came from DDR3, not from a camera.
+   Every byte of the stream matched the model. Section 8 of the user guide gives the measurements.
 
 ## Contents
 
@@ -75,11 +83,11 @@ must not contain spaces.
 make -C sim
 ```
 
-The test bench runs four 128x80 sequences through each top level module. The first uses constant QP and the second
-uses rate control. The third combines rate control, slices, refresh and dropping. The fourth varies the chroma QP
-offset. On a laptop this takes two to five minutes, mostly for C++ compilation. The bench compares
-every stream byte and every reconstructed sample.
-Look for eight lines beginning with `TEST PASS`.
+The test bench runs five vectors through each top level module. Four use 128x80. The first uses constant QP and
+the second uses rate control. The third combines rate control, slices, refresh and dropping. The fourth varies
+the chroma QP offset. The fifth uses 128x72 and tests cropping, with a fixed input pace on the native port.
+The bench compares every stream byte and every reconstructed sample. Look for ten lines beginning with `TEST PASS`.
+This takes a few minutes, mostly for the C++ compiler.
 
 ```
 building native
@@ -92,10 +100,15 @@ TEST PASS .../cqp_128x80: 6 pictures, 5307 bytes, slowest picture ... clocks (AX
 TEST PASS .../rc_128x80: 6 pictures, 4577 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
 TEST PASS .../refresh_128x80: 7 pictures, 8922 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
 TEST PASS .../chroma_128x80: 11 pictures, 62263 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
+building crop_native
+building crop_axi4
+TEST PASS .../crop_128x72: 5 pictures, 4761 bytes, slowest picture ... clocks, longest wait of a line ... clocks (AXI4 0, lat 20, stall 25, seed 1)
+TEST PASS .../crop_128x72: 5 pictures, 4761 bytes, slowest picture ... clocks (AXI4 1, lat 20, stall 25, seed 1)
 ```
 
 `sim/Makefile` describes more targets and the options for memory latency and pauses, for example
-`make -C sim LAT=60 STALL=50 SEED=7`.
+`make -C sim LAT=60 STALL=50 SEED=7`. To simulate two 1920x1080 pictures on the native port, run
+`make -C sim test_1080p`. It uses Python 3.10 or later and NumPy to make the vector first.
 
 **2. Encode a video with the reference model.** This needs Python 3.10 or later.
 
@@ -121,6 +134,15 @@ The first command synthesises the encoder alone for an `xc7a100tcsg324-1` at 100
 The third runs the AXI4 variant with a memory clock of 142.9 MHz. The last line gives the LUTs, flip-flops, DSP blocks,
 block RAMs and slack. The top of the script lists the arguments for another device and clock.
 
+For 1920x1080 on a Kintex-7 at 175 MHz we used these arguments in Vivado 2026.2.
+
+```sh
+vivado -mode batch -source syn/build.tcl -tclargs route=1 part=xc7k325tffg900-2 period=5.714 \
+    "generics=W_MBS=120 H_MBS=68 CROP_BOTTOM=8 PIC1_BASE=28'h0300000"
+```
+
+For the AXI4 module add `top=h264_enc_720p_axi4 axi_period=6.667` for a 150 MHz memory clock.
+
 **4. Connect it.** Add the files of `filelist.f` to your project and instantiate one of the two top level modules.
 Supply the following.
 
@@ -128,8 +150,10 @@ Supply the following.
 - a request for every picture (`frame_start`), with its type and numbers. For refresh use the module in section 5
   of the user guide with `PERIOD` = 0 or a period longer than a refresh cycle.
 - the samples on `s_*`, each chroma line between its two luma lines.
-- a memory on `mem_*` or `m_axi_*` for two pictures of 1,382,400 bytes. With the default addresses they begin at 0 and at
-  2,097,152, so the memory needs 3,479,552 bytes.
+- a memory on `mem_*` or `m_axi_*` for two pictures. At 1280x720 each needs 1,382,400 bytes. With the default
+  addresses they begin at 0 and at 2,097,152, so the memory needs 3,479,552 bytes.
+  At 1920x1080 each bank needs 3,133,440 bytes, so with `PIC0_BASE` = 0 and `PIC1_BASE` = `28'h030_0000`
+  the memory needs 6,279,168 bytes.
 - a receiver for the bytes on `m_*`.
 
 For a first stream at constant QP, tie `qp` to 30. Tie all `set_*` inputs, `frame_slice_rows`, `frame_refresh_rows`,

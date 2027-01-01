@@ -1,5 +1,108 @@
 # Release notes
 
+## 1.4.0 (2027-01-01)
+
+This version encodes 1920x1080 at 30 pictures/s on a Kintex-7 at 175 MHz. At 1280x720 on an Artix-7 it needs 34 block
+RAM tiles instead of 54.5, and about 300 LUTs less. Both top level modules keep their names, although they are no longer
+limited to 720p.
+
+**Larger pictures and other heights.** The height can be any even number from 34 to 8,688, and a picture can have 8,192
+macroblocks instead of 4,096, counted with a whole last row. The width is a multiple of 32 from 64 to 2,016, as before.
+If the height is not a multiple of 16, round `H_MBS` up and set the parameter `CROP_BOTTOM` to the number of lines that
+this adds. Send only the lines of the picture. The encoder fills the last macroblock row with copies of the last line,
+and the stream tells the decoder to cut them off.
+
+For 1920x1080 set `W_MBS` = 120, `H_MBS` = 68, `CROP_BOTTOM` = 8 and `PIC1_BASE` = `28'h030_0000`, and leave
+`PIC0_BASE` at 0. With the default `PIC1_BASE` the two picture banks would overlap. The memory needs 6,279,168 bytes
+then. Section 8 of `USER_GUIDE.md` says which clock this size needs.
+
+**Less block RAM.** The motion search keeps ten macroblock columns of the reference picture instead of 46 lines over
+the full width. It finds the same vectors. In return a P picture at 1280x720 reads 81 % more beats from the external
+memory, with about 18 times as many read commands.
+
+**Model and bench.** The model takes the size without the added lines, for example `--size 1920x1080`, and `--recon`
+writes that size, too. In Python, `SequenceResult.reconstruction` keeps the added lines, like the reference memory. The
+bench can send the lines at the pace of a live source and limit how many reads and writes the memory takes at a time.
+There is a fifth test vector, `crop_128x72`, and a test at the large size, `make -C sim test_1080p`.
+
+**Corrected in the model.** `encode_sequence` copies the pictures of a generator. Before, the stream was wrong if the
+generator filled the same arrays for every picture.
+
+**To move from 1.3.0**, change nothing in your instance. The ports and parameters of both top level modules, their order
+and their defaults are the same; `CROP_BOTTOM` comes last and is 0 by default. Modules inside the encoder have other
+ports now. With the same input both top level modules give the same stream as in 1.3.0, byte for byte. The addresses in
+the two picture banks and `filelist.f` are the same, too.
+
+But check your memory, because the encoder uses it differently. The clocks in this table are those of `h264_enc_720p`
+with a memory that does not pause:
+
+| 1280x720, default addresses | 1.3.0 | 1.4.0 |
+|---|---:|---:|
+| Commands for a P picture | 263,520 | 361,120 |
+| Read bursts among them | 5,760 | 103,360 |
+| Beats per read burst | up to 16 | 1 or 2 |
+| Read beats for a P picture | 86,400 | 156,800 |
+| Writes of one beat for a picture | 257,760 | 257,760 |
+| Reads in progress | 1 | up to 8 |
+| Writes in progress | up to 8 | up to 16 |
+| Slowest of three pictures, memory latency 100 clocks | 3,387,575 clocks | 2,418,540 clocks |
+| The same with latency 30, but only one read at a time | 2,431,797 clocks | 4,012,098 clocks |
+
+- The next read command can come while a read is in progress. A memory that cannot take another read must hold it back:
+  with `m_axi_arready` low, or with `mem_cmd_ready` low while `mem_cmd_we` is 0.
+- A memory that takes 8 reads and 16 writes at a time can answer later than before. With one read at a time
+  `h264_enc_720p` slows down from a latency of about 15 clocks on and `h264_enc_720p_axi4` from about 20. At a latency
+  of 30 clocks the slowest picture took longer than 1/30 s at 100 MHz with both. The interconnect in between counts,
+  too. Section 7 of `USER_GUIDE.md` has more measurements.
+- `h264_enc_720p` sends all commands one after the other. At 1280x720 and 30 P pictures/s these are 10.8 million a
+  second, one every 9.2 clocks at 100 MHz on average. The memory must be faster than that to have time left for its
+  pauses.
+- In a Vivado block design, state 8 reads and 16 writes in progress at the AXI4 interface of your wrapper. Section 4 of
+  `USER_GUIDE.md` has the attributes. Without them Vivado can build an interconnect for fewer accesses at a time, and
+  that slows the encoder down.
+- The functions `sps` and `encode_picture` of the model have one more argument, `crop_bottom`, at the end. Its default
+  is 0. Give `encode_picture` the same value for every picture, because only the SPS carries it. The function now
+  checks its planes: the luma must be whole macroblocks, Cb and Cr need half its width and height, and the reference
+  must have the size of the source.
+- Use another `BUILD` directory for the simulations than for 1.3.0, or run `make -C sim clean` with the same `BUILD`
+  first. The files in the archive have the date of the release, so `make` could take a simulator built from 1.3.0 for up
+  to date.
+- If you call the test bench from scripts of your own: `make -C sim` gives ten results instead of eight, and the log
+  files of `xsim.sh` have other names. The bench now refuses options and numbers in the `.txt` file that are not decimal
+  numbers in their range, for example `+lat` above 1,000,000 or `+clk_ns=2e1`, and `+slverr` without the AXI4 port. It
+  also fails if a file of the vector has more pictures than the `.txt` file says, or if a seeded fault never happens. It
+  pauses in other clocks, so its numbers of clocks differ from those of 1.3.0.
+
+### Tested
+
+- **Simulation.** All five package vectors pass with both modules in Verilator 5.054 and in Vivado's simulator 2025.2.1,
+  with the same number of clocks. Six sequences at 1920x1080 pass with both modules, too. With `h264_enc_720p` we also
+  simulated twelve other picture sizes, pictures of 8,190 and 8,192 macroblocks, and 1,240 random sequences, 280 of them
+  with a crop. For some of the random sequences a changed copy of the bench pulsed `rc_reset` at every IDR picture. Every
+  stream and every reconstruction equals the model. FFmpeg decoded all of these streams to the same visible samples. The
+  85 tests of single modules pass.
+- **Netlist.** The five package vectors ran through the synthesised netlist of `h264_enc_720p` at 128x80 and 128x72 in
+  Vivado's simulator, with the slowest pictures of the source code.
+- **Placement and routing.** Both modules, alone in the device: 1280x720 at 100 MHz on an Artix-7 of speed grade -1,
+  1920x1080 at 175 MHz on a Kintex-7 of speed grade -2.
+- **Arty A7-100T, 1280x720.** `h264_enc_720p` encoded 30 pictures/s from a camera. We compared 60 pictures from each of
+  two recordings of its colour bars with the model, and every byte is equal. Three camera recordings of 600, 60 and 60
+  seconds, with targets of 4, 2 and 8 Mbit/s, decode without errors, and no picture is missing.
+- **Genesys 2, 1920x1080 and 1280x720.** `h264_enc_720p_axi4` encoded pictures from the DDR3 of the board, sent at the
+  pace of a live source: 5,358 pictures of 1920x1080 at 30 pictures/s and 9,120 of 1280x720 at 60 pictures/s, each time
+  a clip of 20 pictures played forwards and backwards. No picture was late and no line had to wait. Every byte of the
+  streams equals the model.
+- **Model.** All 220 tests pass in Python 3.10 and 3.14. In 96 runs without a crop, over types of rate control, IDR
+  periods, refresh and dropping, the streams and reconstructions are those of 1.3.0.
+
+### Not tested
+
+- No camera or other live source has fed the encoder at 1920x1080.
+- `h264_enc_720p` has not run on the Genesys 2 and `h264_enc_720p_axi4` not on the Arty A7-100T.
+- We decoded only with FFmpeg and did not use a conformance checker. The encoder does not enforce the limit of 3200 bits
+  per macroblock. Section 1 of `USER_GUIDE.md` gives examples.
+- We simulated only with Verilator and Vivado's simulator, and built the core only for Artix-7 and Kintex-7, with Vivado.
+
 ## 1.3.0 (2026-12-30)
 
 This version improves rate control for streams with intra refresh, one IDR picture and no planned end. The target of

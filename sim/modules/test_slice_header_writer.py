@@ -4,18 +4,21 @@
 from random import Random
 
 import cocotb
+import pytest
 from bench import bits, check, drive, reset, run, start, tick
 from h264_model.slice_header import slice_header
 
 
-def test_slice_header_writer() -> None:
-    run(__file__, "expgolomb_ue", "expgolomb_se", "bit_chunker")
+@pytest.mark.parametrize("width", [12, 13])
+def test_slice_header_writer(width: int) -> None:
+    run(__file__, "expgolomb_ue", "expgolomb_se", "bit_chunker", ADDR_W=width)
 
 
 async def emit(
     dut: object, is_p: bool, num: int, pic_id: int, delta: int, address: int, unfiltered: bool
 ) -> None:
     expected = bits(slice_header(is_p, num, pic_id, delta, address, unfiltered))
+    mask = (1 << len(dut.first_mb_in_slice)) - 1
     done = (14 if is_p else 17 + int(pic_id == 15)) + int(abs(delta) >= 8)
     if address:
         length = 2 * (address + 1).bit_length() - 1
@@ -26,7 +29,7 @@ async def emit(
     for cycle in range(1, done + 1):
         await tick(dut)
         drive(dut, start=0, frame_is_p=not is_p, frame_num=0, idr_pic_id=0, slice_qp_delta=0)
-        drive(dut, first_mb_in_slice=address ^ 4095, unfiltered_top=not unfiltered)
+        drive(dut, first_mb_in_slice=address ^ mask, unfiltered_top=not unfiltered)
         check(dut, done=cycle == done)
         if cycle <= 3 or cycle >= done - 1:
             check(dut, wr_valid=cycle in (3, done - 1))
@@ -50,8 +53,10 @@ async def headers(dut: object) -> None:
     await reset(dut)
     check(dut, done=0, wr_valid=0)
     rng = Random(53)
+    limit = 1 << int(dut.ADDR_W.value)
+    extra = (4096, 8159, 8191) if limit == 8192 else ()
     for delta in range(-51, 52):
-        for address in (0, 1, 2, 3, 4095, rng.randrange(4096)):
+        for address in (0, 1, 2, 3, 4095, *extra, rng.randrange(limit)):
             for unfiltered in (False, True):
                 await emit(dut, False, rng.randrange(16), delta % 16, delta, address, unfiltered)
                 await emit(dut, True, delta % 16, rng.randrange(16), delta, address, unfiltered)

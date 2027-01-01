@@ -28,17 +28,30 @@ def encode_picture(
     layout: PictureRows | None = None,
     drop: bool = False,
     chroma_qp_offset: int = 0,
+    crop_bottom: int = 0,
 ) -> tuple[bytes, Planes]:
-    """Encode an IDR when reference is absent, otherwise a P picture."""
+    """Encode an IDR when reference is absent, otherwise a P picture.
+
+    The planes of source and reference hold whole macroblocks. Take the reference from the call
+    for the previous picture. crop_bottom only tells the decoder how many luma lines to cut off.
+    """
     h, w = source[0].shape
+    if h % 16 or w % 16:
+        raise ValueError(f"expected whole macroblocks, not {w}x{h} samples")
+    if any(p.shape != (h // 2, w // 2) for p in source[1:]):
+        raise ValueError("4:2:0 requires Cb and Cr at half the luma width and height")
+    if reference is not None and [p.shape for p in reference] != [p.shape for p in source]:
+        raise ValueError("the reference must have the size of the source, with the lines that are cut off")
     width, height = w // 16, h // 16
     if layout is None:
         layout = PictureRows(height, 0, 0, 0)
     decoded = tuple(np.zeros_like(p) for p in source)
     is_p = reference is not None
     units = []
+    # Made for every picture, because this also checks the size and crop_bottom.
+    parameter_sets = sps(width, height, crop_bottom), pps(base_qp, chroma_qp_offset)
     if layout.carries_pps(is_p):
-        units.extend((sps(width, height), pps(base_qp, chroma_qp_offset)))
+        units.extend(parameter_sets)
     if 1 <= layout.cycle_length <= 16:
         units.append(recovery_point(layout.cycle_length - 1))
 

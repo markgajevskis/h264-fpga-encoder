@@ -129,9 +129,11 @@ module rate_ctrl #(
     // The picture update counts the complete segments left and then the remainder of LASTSZ reports.
     localparam int E_NW   = NSEG - 1;
 
-    // Check that the largest sum and the segment layout fit the datapath.
-    if (64'(NMB) * 64'd131070 >= 64'd1 << (AW - 1)) begin : g_err_nmb
-        $fatal(1, "rate_ctrl: NMB too large for the 30-bit datapath");
+    // Check that the largest sum and the segment layout fit the datapath. The report total saturates
+    // at S_BITS after each segment. The guard adds up to eight times a buffer size to it.
+    if ((64'd1 << S_BITS) + 64'(W_MBS) * 64'd131070 >= 64'd1 << (AW - 1) ||
+        (64'd1 << S_BITS) + 64'd8 * 64'(BYTES_MAX) >= 64'd1 << (AW - 1)) begin : g_err_sum
+        $fatal(1, "rate_ctrl: a row of %0d macroblocks is too wide for the 30-bit datapath", W_MBS);
     end
     if (NSEG > 32) begin : g_err_lag
         $fatal(1, "rate_ctrl: more than 32 statistics segments required");

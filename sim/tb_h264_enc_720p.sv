@@ -12,41 +12,57 @@
 // the simulation through $fatal: a check of the bench prints TEST FAIL and its
 // reason, a check inside the encoder prints a message of its own.
 //
-// Options:
+// W_MBS and H_MBS count whole macroblocks. CROP_BOTTOM is the number of
+// lines omitted from the bottom of the picture (even, 0 to 14, default 0).
+//
+// Options. Give each one once: a simulator takes the first of two. Numbers have decimal digits,
+// whole numbers at most 18 and a sign if needed, periods at most one point. The bench refuses other
+// text and values outside these ranges.
 //   +vec=<path>         the vector: path of its files without the extension
-//   +lat=<n>            wait clocks of the memory, 0 or more (20): an answer comes
+//   +line=<n>           clocks per luma line, up to 10^9 (0: random pauses). With a fixed
+//                       pace, CbCr follows even luma lines immediately. The bench reports
+//                       the longest wait from a line's due clock to its first transfer.
+//   +max_wait=<n>       with +line: fail after a longer wait, 0 to 10^12 clocks (default: any)
+//   +lines=<n>          lines per picture including blanking, up to 10^6 (default: picture
+//                       height). Backpressure never shifts the schedule of later pictures.
+//   +lat=<n>            wait clocks of the memory, 0 to 1000000 (20): an answer comes
 //                       n + 1 clocks after its command and data at the earliest
+//   +reads=<n>          reads that the memory takes at a time, 1 to 64 (64). After the last
+//                       beat of one it takes the next one a clock later at the earliest
+//   +writes=<n>         the same for write commands and their responses, 1 to 32 (32). With
+//                       AXI4 = 1 data can come before the address and do not count
 //   +stall=<n>          pauses, 0 to 90 (25): n percent of the single clocks and
 //                       n / 8 percent of the blocks of 64 clocks, chosen independently
-//                       for each channel. With AXI4 = 0 a command waits when
-//                       one of the two address channels pauses
-//   +seed=<n>           seed of the pauses (1)
-//   +timeout=<n>        clocks after which the test fails (by picture size)
+//                       for each channel. With AXI4 = 0 a write command waits for the
+//                       write address channel and a read command for the other one
+//   +seed=<n>           seed of the pauses, 32 bits with a sign (1)
+//   +timeout=<n>        clocks after which the test fails, up to 10^12 (by picture size)
 //   +clk_ns=<t>         period of clk in ns, 1 to 1000 (10.0)
 //   +axi_ns=<t>         period of axi_clk in ns, 1 to 1000 (7.7)
 //   +reset_at=<n>       a second reset, n clocks of clk after the bench has left
 //                       the first one, axi_rst at the next edge of axi_clk. Then
-//                       the vector starts again (0: no second reset)
+//                       the vector starts again (0: no second reset, up to 10^12)
 //   +reset_len=<n>      length of the second reset in clocks of its own clock (10),
-//                       at least 2, with AXI4 = 1 at least 1
+//                       at least 2, with AXI4 = 1 at least 1, up to 10^9
 //   +reset_by_rst       AXI4 = 1: use rst for the second reset. The default is axi_rst.
 //                       Either input must reset both sides.
-//   +verbose            one line per picture
-//   +drop_strobe=<n>    seeded fault: the memory loses one byte of write n (from 0)
-//   +slverr=<n>         seeded fault: read burst n (from 0) is answered with
+//   +verbose            one line per picture; at the end the numbers of writes, reads and
+//                       read beats, and how many of them were in progress at a time
+//   +drop_strobe=<n>    seeded fault: the memory loses one byte of write n, 0 to 2147483647
+//   +slverr=<n>         seeded fault: read burst n, 0 to 2147483647, is answered with
 //                       SLVERR; AXI4 = 1 only
 //
 // Files of a vector:
-//   .txt       numbers in text form. First: width height pictures qp. Then for
+//   .txt       numbers in text form. First: width height pictures qp (visible size). Then for
 //              each picture: is_p frame_num idr_pic_id frame_gap set_cbr set_mean
 //              set_p_target set_idr_target set_buf set_qp_min set_qp_max, and
 //              the length of the picture in the stream in bytes. Append slice_rows
 //              and refresh_rows, then optionally frame_drop, frame_chroma_qp_offset
 //              and qp (0..63, defaults to the header value for each picture).
 //              Other omitted values default to zero.
-//   .yuv       input, planar 4:2:0, 8 bit: Y, Cb, Cr of each picture
+//   .yuv       input, planar 4:2:0, 8 bit: Y, Cb, Cr of each picture without padding
 //   .264       expected stream
-//   .rec.yuv   expected reconstruction, same layout as the input
+//   .rec.yuv   expected reconstruction, planar Y, Cb, Cr with all coded lines
 `timescale 1ns/1ps
 `default_nettype none
 
@@ -107,7 +123,7 @@ module tb_memory #(
 );
     import tb_h264_pkg::*;
     localparam int WORDS = ((BASE0 > BASE1 ? int'(BASE0) : int'(BASE1)) + BANK_BYTES) / 16;
-    localparam int WQ = 16;                 // queued writes
+    localparam int WQ = 32;                 // queued writes
     localparam int RQ = 64;                 // queued read beats
 
     logic [127:0] mem [0:WORDS-1];
@@ -128,21 +144,26 @@ module tb_memory #(
     longint       rq_due  [0:RQ-1];
     int rq_wr, rq_rd;
 
-    int lat, stall, seed, drop_strobe, slverr;
+    // The options of the same names (write_limit: +writes). The bench sets them before the clocks start.
+    int lat, reads, write_limit, stall, seed, drop_strobe, slverr;
     longint clock = 0;
-    longint writes = 0, bursts = 0;         // since the last reset
+    longint writes = 0, bursts = 0, beats = 0;      // since the last reset
+    bit injected = 1'b0;                    // a seeded fault has happened since the last reset
+    int open_writes = 0, open_reads = 0;    // accepted, response or last beat not yet taken
+    int most_writes = 0, most_reads = 0;    // highest value of these
 
     initial begin
-        if (!$value$plusargs("lat=%d", lat)) lat = 20;
-        if (!$value$plusargs("stall=%d", stall)) stall = 25;
-        if (!$value$plusargs("seed=%d", seed)) seed = 1;
-        if (!$value$plusargs("drop_strobe=%d", drop_strobe)) drop_strobe = -1;
-        if (!$value$plusargs("slverr=%d", slverr)) slverr = -1;
         for (int i = 0; i < WORDS; i++) begin
             mem[i] = {4{32'hDEAD_BEEF}};
             written[i] = '0;
         end
     end
+
+    // No write in either bank since the last call of not_written for it, and none on its way.
+    function automatic bit untouched();
+        untouched = open_writes == 0 && dq_wr == pq_rd;
+        for (int i = 0; i < WORDS; i++) if (written[i] != '0) untouched = 1'b0;
+    endfunction
 
     // The first byte of a bank that has not been written since the last call for
     // it, or -1. A lost write is seen also if the byte had the right value before.
@@ -153,11 +174,11 @@ module tb_memory #(
         for (int i = 0; i < BANK_BYTES / 16; i++) written[base / 16 + i] = '0;
     endfunction
 
-    // The whole burst lies in one of the two picture banks and in one 4 KiB page.
+    // One or two beats, all in one of the two picture banks and in one 4 KiB page.
     function automatic bit legal(input logic [27:0] addr, input logic [7:0] len);
         int a, n, b0, b1;
         a = int'(addr); n = 16 * (int'(len) + 1); b0 = int'(BASE0); b1 = int'(BASE1);
-        return a % 16 == 0 && n <= 256 && a % 4096 + n <= 4096 &&
+        return a % 16 == 0 && n <= 32 && a % 4096 + n <= 4096 &&
                ((a >= b0 && a + n <= b0 + BANK_BYTES) || (a >= b1 && a + n <= b1 + BANK_BYTES));
     endfunction
 
@@ -167,7 +188,8 @@ module tb_memory #(
             aw_ready <= 1'b0; w_ready <= 1'b0; ar_ready <= 1'b0;
             b_valid <= 1'b0; r_valid <= 1'b0; r_last <= 1'b0; r_resp <= 2'b00;
             aq_wr = 0; dq_wr = 0; pq_wr = 0; pq_rd = 0; rq_wr = 0; rq_rd = 0;
-            writes = 0; bursts = 0;
+            writes = 0; bursts = 0; beats = 0; open_writes = 0; open_reads = 0;
+            injected = 1'b0;
             if (any_written) for (int i = 0; i < WORDS; i++) written[i] = '0;
             any_written = 1'b0;
         end else begin
@@ -176,11 +198,16 @@ module tb_memory #(
                 (w_valid && $isunknown({w_strb, w_last})) ||
                 (ar_valid && $isunknown({ar_addr, ar_len})))
                 tb_h264_enc_720p.fail("unknown value on the memory port");
+            if (b_valid && b_ready) open_writes--;
+            if (r_valid && r_ready && r_last) open_reads--;
+            if (r_valid && r_ready && r_resp != 2'b00) injected = 1'b1;
             if (aw_valid && aw_ready) begin
                 if (!legal(aw_addr, aw_len) || aw_len != 8'd0)
                     tb_h264_enc_720p.fail($sformatf("write address %h, length %0d", aw_addr, aw_len));
                 aq_addr[aq_wr % WQ] = aw_addr;
                 aq_wr++;
+                open_writes++;
+                if (open_writes > most_writes) most_writes = open_writes;
             end
             if (w_valid && w_ready) begin
                 if (w_last !== 1'b1) tb_h264_enc_720p.fail("write beat without its last flag");
@@ -199,7 +226,10 @@ module tb_memory #(
                     int at;
                     strb = dq_strb[pq_rd % WQ];
                     at = int'(aq_addr[pq_rd % WQ]) / 16;
-                    if (writes == longint'(drop_strobe)) strb = strb & (strb - 16'd1);
+                    if (writes == longint'(drop_strobe)) begin
+                        strb = strb & (strb - 16'd1);
+                        injected = 1'b1;
+                    end
                     for (int i = 0; i < 16; i++)
                         if (strb[i]) mem[at][8*i +: 8] = dq_data[pq_rd % WQ][8*i +: 8];
                     written[at] = written[at] | strb;
@@ -220,6 +250,9 @@ module tb_memory #(
                     rq_wr++;
                 end
                 bursts++;
+                beats += longint'(ar_len) + 1;
+                open_reads++;
+                if (open_reads > most_reads) most_reads = open_reads;
             end
             if (!r_valid || r_ready) begin
                 r_valid <= 1'b0; r_last <= 1'b0; r_data <= {4{32'hBAD0_BAD0}};
@@ -231,9 +264,10 @@ module tb_memory #(
                     rq_rd++;
                 end
             end
-            aw_ready <= aq_wr - pq_rd < WQ - 1 && !stalled(seed, stall, 3, clock);
+            aw_ready <= aq_wr - pq_rd < WQ - 1 && open_writes < write_limit && !stalled(seed, stall, 3, clock);
             w_ready  <= dq_wr - pq_rd < WQ - 1 && !stalled(seed, stall, 4, clock);
-            ar_ready <= rq_wr - rq_rd <= RQ - 32 && !stalled(seed, stall, 6, clock);
+            ar_ready <= rq_wr - rq_rd <= RQ - 32 && open_reads < reads &&
+                        !stalled(seed, stall, 6, clock);
         end
     end
 endmodule
@@ -266,12 +300,14 @@ endmodule
 module tb_h264_enc_720p;
     import tb_h264_pkg::*;
     parameter int W_MBS = 8;                // picture width / 16
-    parameter int H_MBS = 5;                // picture height / 16
+    parameter int H_MBS = 5;                // coded height / 16
     parameter bit AXI4  = 1'b0;             // 1: h264_enc_720p_axi4
+    parameter int CROP_BOTTOM = 0;
     localparam logic [27:0] PIC0_BASE = 28'h000_0000;
-    localparam logic [27:0] PIC1_BASE = 28'h020_0000;
-    localparam int W = 16 * W_MBS, H = 16 * H_MBS;
-    localparam int PIC_BYTES = W * H * 3 / 2;
+    localparam logic [27:0] PIC1_BASE = 384 * W_MBS * H_MBS > 28'h020_0000 ? 28'h030_0000 : 28'h020_0000;
+    localparam int W = 16 * W_MBS, H = 16 * H_MBS - CROP_BOTTOM;
+    localparam int SRC_BYTES = W * H * 3 / 2;
+    localparam int PIC_BYTES = W_MBS * H_MBS * 384;
     localparam int MAX_PICTURES = 1024;
 
     // The numbers of one picture in the .txt file.
@@ -309,10 +345,12 @@ module tb_h264_enc_720p;
     // --------------------------------------------------------- options and files
     string vec;
     int stall, seed, lat;
+    longint line_clocks, frame_lines, max_wait;
     longint timeout, reset_at, reset_len;
+    int settle;                             // clocks from a seeded read error to axi_fault, with a margin
     bit verbose, reset_by_rst, ended = 1'b0;
     int fd_txt, fd_yuv, fd_264, fd_rec;
-    int width, height, pictures = 0, qp_value;
+    int pictures = 0, qp_value;
     int pic [0:MAX_PICTURES-1][0:FIELDS-1];
 
     task automatic fail(input string why);
@@ -323,63 +361,164 @@ module tb_h264_enc_720p;
         end
     endtask
 
-    // Read whole decimal fields. A partial $sscanf can hide trailing text and
-    // Vivado's simulator can write variables for which the line has no value.
+    // A whole decimal number. %d would also take the digits before other text, and
+    // only the low bits of a number that is too large.
+    task automatic read_number(input string name, input string text, output longint number);
+        int first;
+        number = 0;
+        first = 0;
+        if (text.len() > 0) if (text[0] == "-" || text[0] == "+") first = 1;
+        if (text.len() == first || text.len() > first + 18)
+            fail($sformatf("%s is '%s', not a whole number of up to 18 digits", name, text));
+        else begin
+            for (int i = first; i < text.len(); i++) begin
+                if (text[i] < "0" || text[i] > "9")
+                    fail($sformatf("%s is '%s', not a whole number of up to 18 digits", name, text));
+                number = 10 * number + longint'(text[i]) - 48;
+            end
+            if (text[0] == "-") number = -number;
+        end
+    endtask
+
+    // The text of the option +name=<text>. found is $test$plusargs of the name: only that finds an
+    // option without text in Vivado's simulator, which takes no name from a variable there.
+    task automatic read_text(input string name, input int found, output bit given, output string text);
+        text = "";
+        given = $value$plusargs({name, "=%s"}, text) != 0;
+        if (found != 0 && !given) begin
+            // Another option can begin with the same letters: +line and +lines.
+            if (!$value$plusargs({name, "%s"}, text)) text = "";
+            if (text == "" || text == "=") fail({"+", name, " needs a number"});
+        end
+    endtask
+
+    // The option +name=<n>, or `otherwise` if it is not given.
+    task automatic read_option(input string name, input int found, input longint low, input longint high,
+                               input longint otherwise, output longint number);
+        string text;
+        bit given;
+        read_text(name, found, given, text);
+        number = otherwise;
+        if (given) begin
+            read_number({"+", name}, text, number);
+            if (number < low || number > high) fail($sformatf("+%s must be %0d to %0d", name, low, high));
+        end
+    endtask
+
+    // The option +name=<t>, a period in ns: digits with at most one point. %f would take 10,5 as 10.
+    task automatic read_period(input string name, input int found, input real otherwise, output real period);
+        string text;
+        bit given;
+        int points;
+        read_text(name, found, given, text);
+        period = otherwise;
+        if (given) begin
+            if (!$value$plusargs({name, "=%f"}, period)) period = 0.0;
+            points = 0;
+            for (int i = 0; i < text.len(); i++)
+                if (text[i] == ".") points++;
+                else if (text[i] < "0" || text[i] > "9") points = 2;
+            if (points > 1 || !(period >= 1.0 && period <= 1000.0)) fail({"+", name, " must be 1 to 1000"});
+        end
+    endtask
+
+    // The next number of the .txt file.
+    task automatic read_word(input string name, output longint number);
+        string text;
+        number = 0;
+        if ($fscanf(fd_txt, "%s", text) != 1) fail("the .txt file is too short");
+        else read_number(name, text, number);
+    endtask
+
+    // The next number of a picture. The ports take only the low bits, so a larger number would go unnoticed.
+    task automatic read_field(input int picture, input int field);
+        string name;
+        int bits;
+        longint value;
+        case (field)
+            IS_P:       begin name = "is_p";           bits = 1;  end
+            FRAME_NUM:  begin name = "frame_num";      bits = 4;  end
+            IDR_PIC_ID: begin name = "idr_pic_id";     bits = 4;  end
+            GAP:        begin name = "frame_gap";      bits = 8;  end
+            CBR:        begin name = "set_cbr";        bits = 1;  end
+            MEAN:       begin name = "set_mean";       bits = 24; end
+            P_TARGET:   begin name = "set_p_target";   bits = 24; end
+            IDR_TARGET: begin name = "set_idr_target"; bits = 24; end
+            BUFFER:     begin name = "set_buf";        bits = 24; end
+            QP_MIN:     begin name = "set_qp_min";     bits = 6;  end
+            QP_MAX:     begin name = "set_qp_max";     bits = 6;  end
+            default:    begin name = "the length";     bits = 31; end
+        endcase
+        name = $sformatf("picture %0d: %s", picture, name);
+        read_word(name, value);
+        if (value < 0 || value >= (64'sd1 << bits))
+            fail($sformatf("%s is %0d, not 0 to %0d", name, value, (64'sd1 << bits) - 1));
+        pic[picture][field] = int'(value);
+    endtask
+
+    // The optional numbers in the rest of a picture's line. A partial $sscanf can hide text
+    // behind them, and Vivado's simulator can write variables for which the line has no value.
     task automatic read_options(input int picture, input string line);
-        int field, value, digits;
-        bit negative;
+        int field, start;
+        longint value;
         byte ch;
         field = SLICE_ROWS;
-        digits = 0;
-        negative = 0;
-        value = 0;
+        start = 0;
         for (int j = 0; j <= line.len(); j++) begin
             if (j == line.len()) ch = " ";
             else ch = line[j];
             if (ch == " " || (ch >= 9 && ch <= 13)) begin
-                if (digits > 0) begin
+                if (j > start) begin
                     if (field == FIELDS) fail("too many optional fields in the .txt file");
-                    pic[picture][field] = negative ? -value : value;
+                    read_number("an optional field in the .txt file", line.substr(start, j - 1), value);
+                    if (value < -1023 || value > 1023) fail("optional field outside -1023..1023 in the .txt file");
+                    if (field < FIELDS) pic[picture][field] = int'(value);
                     field++;
-                    digits = 0;
-                    negative = 0;
-                    value = 0;
                 end
-            end else if (ch >= "0" && ch <= "9") begin
-                value = 10 * value + int'(ch) - 48;
-                if (value > 1023) fail("optional field outside -1023..1023 in the .txt file");
-                digits++;
-            end else if ((ch == "-" || ch == "+") && digits == 0) begin
-                if (j + 1 >= line.len() || line[j+1] < "0" || line[j+1] > "9")
-                    fail("expected digits after a sign in the .txt file");
-                negative = ch == "-";
-            end else fail("expected whole numbers in the optional fields of the .txt file");
+                start = j + 1;
+            end
         end
         if (field == REFRESH_ROWS) fail("frame_slice_rows without refresh_rows in the .txt file");
         for (int j = field; j < FIELDS; j++) pic[picture][j] = j == PIC_QP ? qp_value : 0;
     endtask
 
     initial begin
-        real clk_ns, axi_ns, slow;
+        real clk_ns, axi_ns, slow, waits;
         string extra;
-        int slices, refresh, drop, offset, picture_qp;
+        int slices, refresh, drop, offset, picture_qp, reads, writes;
+        longint number, width, height;
         vec = "";
         verbose = $test$plusargs("verbose") != 0;
         reset_by_rst = !AXI4 || $test$plusargs("reset_by_rst") != 0;
-        if (!$value$plusargs("clk_ns=%f", clk_ns)) clk_ns = 10.0;
-        if (!$value$plusargs("axi_ns=%f", axi_ns)) axi_ns = 7.7;
-        if (!$value$plusargs("reset_len=%d", reset_len)) reset_len = 10;
-        if (!$value$plusargs("stall=%d", stall)) stall = 25;
-        if (!$value$plusargs("seed=%d", seed)) seed = 1;
-        if (!$value$plusargs("lat=%d", lat)) lat = 20;
-        if (!$value$plusargs("reset_at=%d", reset_at)) reset_at = 0;
         if (!$value$plusargs("vec=%s", vec)) fail("+vec=<path> is missing");
-        if (lat < 0) fail("+lat must not be negative");
-        if (stall < 0 || stall > 90) fail("+stall must be 0 to 90");
-        if (!(clk_ns >= 1.0 && clk_ns <= 1000.0 && axi_ns >= 1.0 && axi_ns <= 1000.0))    // also for not-a-number
-            fail("+clk_ns and +axi_ns must be 1 to 1000");
-        if (reset_at < 0) fail("+reset_at must not be negative");
-        if (reset_len < (AXI4 ? 1 : 2)) fail($sformatf("+reset_len must be at least %0d", AXI4 ? 1 : 2));
+        read_period("clk_ns", $test$plusargs("clk_ns"), 10.0, clk_ns);
+        read_period("axi_ns", $test$plusargs("axi_ns"), 7.7, axi_ns);
+        read_option("stall", $test$plusargs("stall"), 0, 90, 25, number);
+        stall = int'(number);
+        u_mem.stall = stall;
+        read_option("seed", $test$plusargs("seed"), -64'sd2147483648, 64'sd2147483647, 1, number);
+        seed = int'(number);
+        u_mem.seed = seed;
+        read_option("lat", $test$plusargs("lat"), 0, 1_000_000, 20, number);
+        lat = int'(number);
+        u_mem.lat = lat;
+        read_option("reads", $test$plusargs("reads"), 1, 64, 64, number);
+        reads = int'(number);
+        u_mem.reads = reads;
+        read_option("writes", $test$plusargs("writes"), 1, 32, 32, number);
+        writes = int'(number);
+        u_mem.write_limit = writes;
+        read_option("reset_at", $test$plusargs("reset_at"), 0, 64'sd1_000_000_000_000, 0, reset_at);
+        read_option("reset_len", $test$plusargs("reset_len"), AXI4 ? 1 : 2, 1_000_000_000, 10, reset_len);
+        read_option("line", $test$plusargs("line"), 0, 1_000_000_000, 0, line_clocks);
+        read_option("lines", $test$plusargs("lines"), longint'(H), 1_000_000, longint'(H), frame_lines);
+        read_option("max_wait", $test$plusargs("max_wait"), 0, 64'sd1_000_000_000_000, -1, max_wait);
+        if (max_wait >= 0 && line_clocks == 0) fail("+max_wait needs +line");
+        read_option("drop_strobe", $test$plusargs("drop_strobe"), 0, 64'sd2147483647, -1, number);
+        u_mem.drop_strobe = int'(number);
+        read_option("slverr", $test$plusargs("slverr"), 0, 64'sd2147483647, -1, number);
+        u_mem.slverr = int'(number);
+        if (!AXI4 && number >= 0) fail("+slverr needs the AXI4 variant");
         clk_half = clk_ns / 2.0;
         axi_half = axi_ns / 2.0;
         fd_txt = $fopen({vec, ".txt"}, "r");
@@ -390,15 +529,18 @@ module tb_h264_enc_720p;
         if (fd_yuv == 0) fail("cannot open the .yuv file");
         if (fd_264 == 0) fail("cannot open the .264 file");
         if (fd_rec == 0) fail("cannot open the .rec.yuv file");
-        if ($fscanf(fd_txt, "%d %d %d %d", width, height, pictures, qp_value) != 4)
-            fail("the .txt file has no header");
-        if (qp_value < 0 || qp_value > 63) fail("expected header qp in 0..63");
-        if (width != W || height != H)
+        read_word("the width", width);
+        read_word("the height", height);
+        if (width != longint'(W) || height != longint'(H))
             fail($sformatf("the vector is %0dx%0d, the bench is built for %0dx%0d", width, height, W, H));
-        if (pictures < 1 || pictures > MAX_PICTURES) fail("unsupported number of pictures");
+        read_word("the number of pictures", number);
+        if (number < 1 || number > longint'(MAX_PICTURES)) fail("unsupported number of pictures");
+        else pictures = int'(number);
+        read_word("the header qp", number);
+        if (number < 0 || number > 63) fail("expected header qp in 0..63");
+        qp_value = int'(number);
         for (int i = 0; i < pictures; i++) begin
-            for (int j = 0; j <= BYTES; j++)
-                if ($fscanf(fd_txt, "%d", pic[i][j]) != 1) fail("the .txt file is too short");
+            for (int j = 0; j <= BYTES; j++) read_field(i, j);
             if ($fgets(extra, fd_txt) == 0) extra = "";
             read_options(i, extra);
             slices = pic[i][SLICE_ROWS];
@@ -414,10 +556,19 @@ module tb_h264_enc_720p;
                 fail("expected two row counts in 0..1023");
             if (drop < 0 || drop > 1) fail("expected frame_drop in 0..1");
         end
+        if ($fscanf(fd_txt, "%s", extra) == 1) fail("the .txt file has more pictures than its header says");
         slow = AXI4 && axi_ns > clk_ns ? axi_ns / clk_ns : 1.0;     // a slower memory clock stretches everything
-        if (!$value$plusargs("timeout=%d", timeout))
-            timeout = longint'(200_000.0 + real'(reset_at)
-                               + slow * (real'(reset_len) + (8_000.0 * real'(W_MBS * H_MBS) + 2.0) * real'(pictures)));
+        settle = int'(200.0 * slow);
+        // The encoder makes less than 80 writes and 40 reads for a macroblock, at most
+        // 16 and 8 at a time. If the memory takes fewer, they wait for each other.
+        waits = real'(lat + 4) * 100.0 / real'(100 - stall)
+                * (80.0 / real'(writes < 16 ? writes : 16) + 40.0 / real'(reads < 8 ? reads : 8));
+        read_option("timeout", $test$plusargs("timeout"), 1, 64'sd1_000_000_000_000, 0, timeout);
+        if (timeout == 0)
+            timeout = line_clocks * frame_lines * longint'(pictures)
+                    + longint'(200_000.0 + real'(reset_at)
+                               + slow * (real'(reset_len)
+                                         + ((8_000.0 + waits) * real'(W_MBS * H_MBS) + 2.0) * real'(pictures)));
         #1 rst <= 1'b1;
         axi_rst <= 1'b1;
         #1 options_read = 1'b1;
@@ -459,9 +610,9 @@ module tb_h264_enc_720p;
     wire          m_tvalid, m_tlast;
     logic         m_tready;
     wire  [7:0]   m_tdata;
-    wire          picture_done, picture_cycles_valid, axi_fault;
-    wire  [15:0]  commit_count;
-    wire  [23:0]  picture_cycles, st_pic_bytes;
+    wire          picture_done, picture_cycles_valid, boundary_cycles_valid, axi_fault;
+    wire  [15:0]  commit_count, max_mb_cycles;
+    wire  [23:0]  picture_cycles, boundary_cycles, st_pic_bytes;
     wire  [7:0]   fault_vec;
 
     wire          mem_clk, mem_rst;
@@ -472,6 +623,7 @@ module tb_h264_enc_720p;
     wire  [127:0] w_data, r_data;
     wire  [15:0]  w_strb;
     wire  [1:0]   r_resp;
+    wire          write_offered;            // also before the memory is ready
 
     tb_memory #(.BASE0(PIC0_BASE), .BASE1(PIC1_BASE), .BANK_BYTES(PIC_BYTES)) u_mem (
         .clk(mem_clk), .rst(mem_rst),
@@ -486,12 +638,14 @@ module tb_h264_enc_720p;
         wire [2:0] awsize, arsize;
         wire [1:0] awburst, arburst;
         assign mem_clk = axi_clk;
+        assign write_offered = aw_valid || w_valid;
         // The user guide asks for a reset of the memory side with either reset.
         logic mem_reset = 1'b1;
         always @(posedge axi_clk or posedge rst or posedge axi_rst) mem_reset <= rst || axi_rst;
         assign mem_rst = mem_reset;
         h264_enc_720p_axi4 #(
-            .W_MBS(W_MBS), .H_MBS(H_MBS), .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE)
+            .W_MBS(W_MBS), .H_MBS(H_MBS), .CROP_BOTTOM(CROP_BOTTOM),
+            .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE)
         ) dut (
             .clk(clk), .rst(rst), .axi_clk(axi_clk), .axi_rst(axi_rst),
             .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
@@ -506,7 +660,8 @@ module tb_h264_enc_720p;
             .m_tvalid(m_tvalid), .m_tready(m_tready), .m_tdata(m_tdata), .m_tlast(m_tlast),
             .picture_done(picture_done), .commit_count(commit_count),
             .picture_cycles(picture_cycles), .picture_cycles_valid(picture_cycles_valid),
-            .boundary_cycles(), .boundary_cycles_valid(), .max_mb_cycles(),
+            .boundary_cycles(boundary_cycles), .boundary_cycles_valid(boundary_cycles_valid),
+            .max_mb_cycles(max_mb_cycles),
             .fault_vec(fault_vec), .axi_fault(axi_fault),
             .st_f(), .st_f_hwm(), .st_pic_bytes(st_pic_bytes), .st_target(), .st_start_qp(),
             .st_qp_lo(), .st_qp_hi(), .st_rows_at_max(), .st_guard(), .st_overflow(),
@@ -537,11 +692,12 @@ module tb_h264_enc_720p;
             .clk(axi_clk), .rst(mem_rst), .valid(ar_valid), .ready(ar_ready), .payload({ar_addr, ar_len}));
     end else begin : g_native
         wire        cmd_valid, cmd_we;
-        wire        cmd_ready = aw_ready && ar_ready;
+        wire        cmd_ready = cmd_we ? aw_ready : ar_ready;
         wire [27:0] cmd_addr;
         wire [7:0]  cmd_len;
         assign mem_clk  = clk;
         assign mem_rst  = rst;
+        assign write_offered = cmd_valid && cmd_we || w_valid;
         assign aw_valid = cmd_valid && cmd_ready && cmd_we;
         assign ar_valid = cmd_valid && cmd_ready && !cmd_we;
         assign aw_addr  = cmd_addr;
@@ -551,7 +707,8 @@ module tb_h264_enc_720p;
         assign b_ready  = 1'b1;
         assign axi_fault = 1'b0;
         h264_enc_720p #(
-            .W_MBS(W_MBS), .H_MBS(H_MBS), .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE)
+            .W_MBS(W_MBS), .H_MBS(H_MBS), .CROP_BOTTOM(CROP_BOTTOM),
+            .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE)
         ) dut (
             .clk(clk), .rst(rst),
             .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
@@ -572,7 +729,8 @@ module tb_h264_enc_720p;
             .mem_rlast(r_last),
             .picture_done(picture_done), .commit_count(commit_count),
             .picture_cycles(picture_cycles), .picture_cycles_valid(picture_cycles_valid),
-            .boundary_cycles(), .boundary_cycles_valid(), .max_mb_cycles(),
+            .boundary_cycles(boundary_cycles), .boundary_cycles_valid(boundary_cycles_valid),
+            .max_mb_cycles(max_mb_cycles),
             .fault_vec(fault_vec),
             .st_f(), .st_f_hwm(), .st_pic_bytes(st_pic_bytes), .st_target(), .st_start_qp(),
             .st_qp_lo(), .st_qp_hi(), .st_rows_at_max(), .st_guard(), .st_overflow());
@@ -644,18 +802,31 @@ module tb_h264_enc_720p;
 
     // ------------------------------------------------------------------- video in
     // Lines in the order Y 2k, CbCr k, Y 2k+1 for k = 0 .. H/2-1, W/2 beats each.
-    logic [7:0] src [0:PIC_BYTES-1];
+    // The beat prepared at this edge can transfer at clock + 1.
+    logic [7:0] src [0:SRC_BYTES-1];
     int v_pic, v_pair, v_line, v_beat;
+    longint line_due, longest_wait;
+    bit first_luma;
     always @(posedge clk) begin
         if (tb_rst) begin
             s_tvalid <= 1'b0;
+            line_due = clock + 2;
+            longest_wait = 0;
+            first_luma = 0;
             v_pic = 0; v_pair = 0; v_line = 0; v_beat = 0;
             if (fd_yuv != 0) void'($rewind(fd_yuv));
         end else if (!s_tvalid || s_tready) begin
+            if (s_tvalid && first_luma && clock - line_due > longest_wait) begin
+                longest_wait = clock - line_due;
+                if (max_wait >= 0 && longest_wait > max_wait)
+                    fail($sformatf("too slow for the video, a line has waited %0d clocks", longest_wait));
+            end
             s_tvalid <= 1'b0; s_tdata <= 16'hA5A5; s_tuser <= 1'b1; s_tlast <= 1'b1;
-            if (v_pic < pictures && !stalled(seed, stall, 1, clock)) begin
+            if (v_pic < pictures && (line_clocks == 0 ? !stalled(seed, stall, 1, clock)
+                                                       : v_line == 1 || clock + 1 >= line_due)) begin
                 int at;
-                if (v_pair == 0 && v_line == 0 && v_beat == 0 && $fread(src, fd_yuv) != PIC_BYTES)
+                first_luma = v_line != 1 && v_beat == 0;
+                if (v_pair == 0 && v_line == 0 && v_beat == 0 && $fread(src, fd_yuv) != SRC_BYTES)
                     fail("the .yuv file is too short");
                 s_tvalid <= 1'b1;
                 s_tuser  <= v_pair == 0 && v_line == 0 && v_beat == 0;
@@ -668,9 +839,17 @@ module tb_h264_enc_720p;
                     s_tdata <= {src[at + 1], src[at]};
                 end
                 v_beat++;
-                if (v_beat == W/2) begin v_beat = 0; v_line++; end
+                if (v_beat == W/2) begin
+                    if (v_line != 1) line_due += line_clocks;
+                    v_beat = 0;
+                    v_line++;
+                end
                 if (v_line == 3)   begin v_line = 0; v_pair++; end
-                if (v_pair == H/2) begin v_pair = 0; v_pic++;  end
+                if (v_pair == H/2) begin
+                    line_due += (frame_lines - longint'(H)) * line_clocks;
+                    v_pair = 0;
+                    v_pic++;
+                end
             end
         end
     end
@@ -689,9 +868,11 @@ module tb_h264_enc_720p;
     // can see this.
     always @(posedge clk)
         if (!tb_rst && ($isunknown({frame_ready, s_tready, m_tvalid, picture_done, commit_count,
-                                    picture_cycles_valid, fault_vec, axi_fault}) ||
+                                    picture_cycles_valid, boundary_cycles_valid, max_mb_cycles,
+                                    fault_vec, axi_fault}) ||
                         (m_tvalid && $isunknown({m_tdata, m_tlast})) ||
-                        (picture_cycles_valid && $isunknown(picture_cycles))))
+                        (picture_cycles_valid && $isunknown(picture_cycles)) ||
+                        (boundary_cycles_valid && $isunknown(boundary_cycles))))
             fail("unknown value on an output");
 
     // ---------------------------------------------------------------- byte stream
@@ -765,9 +946,32 @@ module tb_h264_enc_720p;
                 if (missing >= 0)
                     fail($sformatf("picture %0d, byte %0d of the reconstruction has not been written",
                                    d_pic, missing));
+                if (!u_mem.untouched())
+                    fail($sformatf("picture %0d: a write to the other bank, or one without a response", d_pic));
                 d_pic++;
                 if (verbose) $display("picture %0d of %0d: %0d clocks", d_pic, pictures, duration);
             end
+        end
+    end
+
+    // One clock after the encoder has begun a picture it tells the distance from the
+    // picture_done before it to this start, at most 2^24 - 1. The start itself cannot
+    // be seen from outside.
+    longint last_done, distance;
+    int     ends, distances;
+    always @(posedge clk) begin
+        if (tb_rst) begin
+            ends = 0; distances = 0;
+        end else begin
+            if (boundary_cycles_valid) begin
+                distances++;
+                distance = clock - 1 - last_done;
+                if (distance > longint'(24'hFF_FFFF)) distance = longint'(24'hFF_FFFF);
+                if (distances != ends) fail("boundary_cycles_valid is not high once after each picture_done");
+                else if (boundary_cycles !== 24'(distance))
+                    fail($sformatf("boundary_cycles is %0d, not %0d", boundary_cycles, distance));
+            end
+            if (picture_done) begin ends++; last_done = clock; end
         end
     end
 
@@ -776,6 +980,7 @@ module tb_h264_enc_720p;
     // At the falling edge all checks of the clock have been made, in any simulator.
     localparam int QUIET = 1000 * W_MBS;
     int tail;
+    string waited;
     always @(negedge clk) begin
         if (clock > timeout && timeout > 0)
             fail($sformatf("no end; pictures requested %0d, sent %0d, coded %0d, in memory %0d",
@@ -785,18 +990,34 @@ module tb_h264_enc_720p;
             if (fault_vec !== 8'd0) fail($sformatf("fault_vec is %b", fault_vec));
             if (axi_fault !== 1'b0) fail("axi_fault is set");
             if (o_pic == pictures && d_pic == pictures) tail++;     // 1 in the clock that completed the last picture
-            if (tail > QUIET && !ended) begin
+            if (tail > 0 && write_offered) fail("the memory has been written after the last picture");
+            if (tail > QUIET + (u_mem.injected ? settle : 0) && !ended) begin
                 if ($fgetc(fd_264) >= 0) fail("the stream is shorter than the .264 file");
+                if ($fgetc(fd_yuv) >= 0) fail("the .yuv file has more pictures than the .txt file");
+                if ($fgetc(fd_rec) >= 0) fail("the .rec.yuv file has more pictures than the .txt file");
+                if (!u_mem.untouched()) fail("the memory has been written after the last picture");
                 if (took_requests != pictures) fail("a request has not been taken");
-                if (took_beats != pictures * (PIC_BYTES / 2)) fail("a part of the video has not been taken");
+                if (took_beats != pictures * (SRC_BYTES / 2)) fail("a part of the video has not been taken");
                 if (restarts != (reset_at > 0 ? 1 : 0)) fail("the pictures ended before the reset");
                 if (commit_count !== 16'(pictures)) fail("commit_count is wrong");
+                if (distances != pictures - 1) fail("boundary_cycles_valid is missing");
+                // Two macroblocks of a picture are never further apart than its start and end.
+                if (max_mb_cycles == 16'd0 || longint'(max_mb_cycles) > slowest) fail("max_mb_cycles is wrong");
                 if (pic[pictures-1][CBR] != 0 && st_pic_bytes !== 24'(pic[pictures-1][BYTES]))
                     fail("st_pic_bytes is wrong");
+                if (verbose) begin
+                    $display("memory: %0d writes, %0d reads of %0d beats", u_mem.writes, u_mem.bursts, u_mem.beats);
+                    $display("memory: at most %0d writes and %0d reads in progress",
+                             u_mem.most_writes, u_mem.most_reads);
+                end
+                if ((u_mem.drop_strobe >= 0 || u_mem.slverr >= 0) && !u_mem.injected)
+                    fail("the seeded fault has not happened");
+                waited = "";
+                if (line_clocks > 0) waited = $sformatf(", longest wait of a line %0d clocks", longest_wait);
                 if (!ended) $display(
-                    "TEST PASS %s: %0d pictures, %0d bytes, slowest picture %0d clocks (AXI4 %0d, lat %0d, \
+                    "TEST PASS %s: %0d pictures, %0d bytes, slowest picture %0d clocks%s (AXI4 %0d, lat %0d, \
 stall %0d, seed %0d)",
-                    vec, pictures, o_total, slowest, AXI4, lat, stall, seed);
+                    vec, pictures, o_total, slowest, waited, AXI4, lat, stall, seed);
                 ended = 1'b1;
                 $finish;
             end

@@ -10,10 +10,11 @@
 // row counts, chroma QP offset, frame_drop, frame_gap and set_* values. Start with an IDR picture.
 // Use an even macroblock width for aligned chroma reads. Input may run ahead of encoding. Send each pair of luma
 // lines with the interleaved Cb/Cr line between them, two samples per beat, low byte first.
+// A picture ends CROP_BOTTOM lines above the end of the last macroblock row.
 // Hold valid and payload until ready on both streams and on memory commands and data.
 // Write responses last one clock and cannot wait. Returns follow command order per direction.
 //
-// The first complete strip and any required reference window allow prefetch to begin.
+// The first complete strip allows source prefetch. Each search waits for its reference columns.
 // The core waits for prefetch, completion of the preceding byte stream at the core and,
 // when set_cbr is high, a starting QP. Latency depends on coding and stalls. picture_done
 // pulses at reconstruction commit. The last output byte can transfer on either side of it.
@@ -23,6 +24,7 @@ module enc_system #(
     parameter int H_MBS = 45,
     parameter logic [27:0] PIC0_BASE = 28'h000_0000,
     parameter logic [27:0] PIC1_BASE = 28'h020_0000,
+    parameter int CROP_BOTTOM = 0,
     localparam int STRIP_LINES = 40,
     localparam int W = W_MBS * 16,
     localparam int H = H_MBS * 16,
@@ -108,7 +110,6 @@ module enc_system #(
     wire p_decided;
     localparam int YA = $clog2(W * H);
     localparam int CA = $clog2((W/2) * (H/2));
-    localparam int REF_AW = ($clog2(W*H*3/8) > 1) ? $clog2(W*H*3/8) : 1;
     localparam int X_W = ($clog2(W) > 1) ? $clog2(W) : 1;
     localparam int Y_W = ($clog2(H) > 1) ? $clog2(H) : 1;
 
@@ -253,7 +254,9 @@ module enc_system #(
     wire [MB_Y_W:0]   src_rows_ready;
     wire              src_row_release, strip_fault;
 
-    vid_in_strip_buffer #(.W_MBS(W_MBS), .H_MBS(H_MBS), .STRIP_LINES(STRIP_LINES)) u_strip (
+    vid_in_strip_buffer #(
+        .W_MBS(W_MBS), .H_MBS(H_MBS), .STRIP_LINES(STRIP_LINES), .CROP_BOTTOM(CROP_BOTTOM)
+    ) u_strip (
         .clk(clk), .rst(rst),
         .s_tvalid(s_tvalid), .s_tready(s_tready), .s_tdata(s_tdata),
         .s_tuser(s_tuser), .s_tlast(s_tlast),
@@ -266,22 +269,19 @@ module enc_system #(
 
     // ---- Source delivery and motion search ----
     // Before granting macroblock k, check that prefetch can reach k+2. The last grant
-    // of a row releases the strip and, for P pictures, advances the reference window.
+    // of a row releases the source strip.
     wire enc_src_req, gated_src_req, adapter_src_valid;
     wire [MB_X_W-1:0] enc_src_mb_x;
     wire [MB_Y_W-1:0] enc_src_mb_y;
     wire [MB_IDX_W-1:0] enc_src_mb_idx;
-    wire [MB_Y_W:0] ref_rows_ready;
-    wire ref_row_release;
 
     mb_row_gate #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_gate (
-        .clk(clk), .rst(rst), .frame_is_p(cur_is_p),
+        .clk(clk), .rst(rst),
         .core_src_req(enc_src_req), .core_src_mb_x(enc_src_mb_x),
         .core_src_mb_y(enc_src_mb_y), .adapter_src_req(gated_src_req),
         .adapter_src_valid(adapter_src_valid),
-        .src_rows_ready(src_rows_ready), .ref_rows_ready(ref_rows_ready),
-        .prime_ok(prime_ok), .src_row_release(src_row_release),
-        .ref_row_release(ref_row_release)
+        .src_rows_ready(src_rows_ready),
+        .prime_ok(prime_ok), .src_row_release(src_row_release)
     );
 
     wire [1:0] src_slot, src_release_slot;
@@ -299,8 +299,10 @@ module enc_system #(
     wire signed [15:0] src_mv_l0_x_qpel, src_mv_l0_y_qpel;
     wire [5:0] src_requested_qp;
     wire [16:0] src_p16_y_sad;
-    wire ref_rd_valid, ref_rd_data_valid;
-    wire [REF_AW-1:0] ref_rd_addr;
+    wire ref_ready, ref_rd_valid, ref_rd_last, ref_rd_data_valid;
+    wire [1:0] ref_rd_plane;
+    wire [MB_Y_W+3:0] ref_rd_row;
+    wire [MB_X_W-1:0] ref_rd_col;
     wire [127:0] ref_rd_beat;
     wire signed [7:0] mv_query_left_mv_x;
     wire signed [5:0] mv_query_left_mv_y;
@@ -321,7 +323,7 @@ module enc_system #(
     wire [MB_X_W-1:0] mv_query_mb_x;
     wire mv_query_has_top;
     wire signed [15:0] mv_query_mvp_x, mv_query_mvp_y;
-    ref_mb_source_stream #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_pred_source (
+    ref_mb_source_stream #(.W_MBS(W_MBS), .H_MBS(H_MBS), .CROP_BOTTOM(CROP_BOTTOM)) u_pred_source (
         .mv_query_mb_x(mv_query_mb_x), .mv_query_has_top(mv_query_has_top),
         .mv_query_mvp_x(mv_query_mvp_x), .mv_query_mvp_y(mv_query_mvp_y),
         .mv_query_left_mv_x(mv_query_left_mv_x), .mv_query_left_mv_y(mv_query_left_mv_y),
@@ -347,9 +349,8 @@ module enc_system #(
         .src_p16_y_sad(src_p16_y_sad),
         .ry_valid(ry_valid), .ry_addr(ry_addr), .ry_data(ry_data),
         .rc_valid(rc_valid), .rc_is_cr(rc_is_cr), .rc_addr(rc_addr), .rc_data(rc_data),
-        .ref_rd_valid(ref_rd_valid), .ref_rd_addr(ref_rd_addr),
-        .ref_rd_data_valid(ref_rd_data_valid),
-        .ref_rd_beat(ref_rd_beat),
+        .ref_ready, .ref_rd_valid, .ref_rd_plane, .ref_rd_row, .ref_rd_col, .ref_rd_last,
+        .ref_rd_data_valid, .ref_rd_beat,
         .prime_done(prime_done),
         .source_order_fault(source_order_fault), .fault(adapter_fault)
     );
@@ -375,7 +376,7 @@ module enc_system #(
     wire [MB_IDX_W-1:0] enc_stats_mb_idx;
     wire [15:0] enc_stats_bits_header, enc_stats_bits_texture;
 
-    enc_core #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_encoder (
+    enc_core #(.W_MBS(W_MBS), .H_MBS(H_MBS), .CROP_BOTTOM(CROP_BOTTOM)) u_encoder (
         .mv_query_mb_x(mv_query_mb_x), .mv_query_has_top(mv_query_has_top),
         .mv_query_left_mv_x(mv_query_left_mv_x), .mv_query_left_mv_y(mv_query_left_mv_y),
         .mv_query_mvp_x(mv_query_mvp_x), .mv_query_mvp_y(mv_query_mvp_y),
@@ -508,11 +509,8 @@ module enc_system #(
     // A commit redirects refill to the completed bank. The search reads one beat per request.
     ref_window_cache #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_cache (
         .clk(clk), .rst(rst), .commit_pulse(commit_pulse), .ref_base(ref_base),
-        .ref_row_release(ref_row_release),
-        .pred_rd_valid(ref_rd_valid), .pred_rd_addr(ref_rd_addr),
-        .pred_rd_data_valid(ref_rd_data_valid),
-        .pred_rd_beat(ref_rd_beat),
-        .ref_rows_ready(ref_rows_ready), .fault(cache_fault),
+        .ref_ready, .ref_rd_valid, .ref_rd_plane, .ref_rd_row, .ref_rd_col, .ref_rd_last,
+        .ref_rd_data_valid, .ref_rd_beat, .fault(cache_fault),
         .m_cmd_valid(c_cmd_valid[1]), .m_cmd_ready(c_cmd_ready[1]), .m_cmd_we(c_cmd_we[1]),
         .m_cmd_addr(c_cmd_addr[1]), .m_cmd_len(c_cmd_len[1]),
         .m_wdata_valid(c_wdata_valid[1]),
@@ -521,7 +519,7 @@ module enc_system #(
         .m_rdata(c_rdata[1]), .m_rlast(c_rlast[1])
     );
 
-    mem_burst_arbiter #(.N_CLIENTS(2)) u_arb (
+    mem_burst_arbiter #(.N_CLIENTS(2), .TAG_DEPTH(16)) u_arb (
         .clk(clk), .rst(rst),
         .c_cmd_valid(c_cmd_valid), .c_cmd_ready(c_cmd_ready), .c_cmd_we(c_cmd_we),
         .c_cmd_addr(c_cmd_addr), .c_cmd_len(c_cmd_len),

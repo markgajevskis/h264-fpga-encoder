@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // h264_enc_720p encodes progressive 8-bit 4:2:0 video as H.264 Constrained Baseline.
-// Version 1.3.0
+// Version 1.4.0
 //
 // Each request sets slice spacing, refresh rows and whether to drop sparse inter luma levels.
 // An IDR or refresh cycle start also sets the chroma QP offset until the next PPS.
 //
 // enc_system buffers input strips, codes whole rows in each slice and writes filtered pictures
 // alternately to two reference banks. This wrapper checks the bank layout and registers qp.
-// Use an even width of 4..126 and a height of 3..543 macroblocks, at most 4096 in total.
+// Use an even width of 4..126 and a height of 3..543 macroblocks, at most 8192 in total. For a height that is
+// no multiple of 16 round H_MBS up and set CROP_BOTTOM to the lines too many, for 1080 lines 68 and 8.
+// Send only the lines of the picture. The encoder repeats the last one, and the stream tells the decoder to
+// cut the copies off. Both picture banks hold all coded lines.
 //
 // All ports use the rising edge of clk. Hold rst high for at least two edges with frame_start
 // low. Reset memory transactions too. Discard partial pictures and restart with an IDR.
@@ -29,7 +32,8 @@ module h264_enc_720p #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
     parameter logic [27:0] PIC0_BASE = 28'h000_0000,
-    parameter logic [27:0] PIC1_BASE = 28'h020_0000
+    parameter logic [27:0] PIC1_BASE = 28'h020_0000,
+    parameter int CROP_BOTTOM = 0                   // Coded luma lines below the picture, even, 0 to 14.
 ) (
     // Common clock and active-high synchronous reset.
     input  wire               clk,
@@ -116,8 +120,11 @@ module h264_enc_720p #(
     if (H_MBS < 3 || H_MBS > 543) begin : g_height
         $fatal(1, "h264_enc_720p: H_MBS is %0d, not a number from 3 to 543", H_MBS);
     end
-    if (64'(W_MBS) * 64'(H_MBS) > 64'd4096) begin : g_area
-        $fatal(1, "h264_enc_720p: %0d x %0d macroblocks are more than 4096", W_MBS, H_MBS);
+    if (64'(W_MBS) * 64'(H_MBS) > 64'd8192) begin : g_area
+        $fatal(1, "h264_enc_720p: %0d x %0d macroblocks are more than 8192", W_MBS, H_MBS);
+    end
+    if (CROP_BOTTOM < 0 || CROP_BOTTOM > 14 || CROP_BOTTOM % 2 != 0) begin : g_crop
+        $fatal(1, "h264_enc_720p: CROP_BOTTOM is %0d, not an even number from 0 to 14", CROP_BOTTOM);
     end
     // Each bank needs 256 Y bytes and 64 bytes per chroma plane per macroblock.
     // Wide sums expose a bank end beyond the 28-bit address range.
@@ -139,7 +146,9 @@ module h264_enc_720p #(
     logic [5:0] qp_q;
     always_ff @(posedge clk) qp_q <= qp < QP_LOW ? QP_LOW : qp > QP_HIGH ? QP_HIGH : qp;
 
-    enc_system #(.W_MBS(W_MBS), .H_MBS(H_MBS), .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE)) u_system (
+    enc_system #(
+        .W_MBS(W_MBS), .H_MBS(H_MBS), .PIC0_BASE(PIC0_BASE), .PIC1_BASE(PIC1_BASE), .CROP_BOTTOM(CROP_BOTTOM)
+    ) u_system (
         .clk(clk), .rst(rst),
         .frame_start(frame_start), .frame_ready(frame_ready), .frame_is_p(frame_is_p),
         .frame_num(frame_num), .idr_pic_id(idr_pic_id),

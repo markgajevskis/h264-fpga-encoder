@@ -3,6 +3,7 @@
 
 """Build one top from the public file list. Sample outputs between rising edges."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -30,6 +31,10 @@ SEARCH_MODULES = (
     "subpel_chroma",
     "subpel_pred_store",
 )
+
+# Python leaves the assert statements out when it optimises.
+if not __debug__:
+    raise RuntimeError("the module tests check with assert: run Python without -O and PYTHONOPTIMIZE")
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "model"))
@@ -74,7 +79,9 @@ def run(file: str, *dependencies: str, **parameters: int) -> None:
             build_args=["--assert"],
             timescale=("1ns", "1ps"),
         )
-    results = sim.test(hdl_toplevel=top, test_module=test, build_dir=build)
+    results = sim.test(
+        hdl_toplevel=top, test_module=test, build_dir=build, extra_env={"PARAMETERS": json.dumps(parameters)}
+    )
     # A filter leaves a skipped entry for each test it excludes.
     cases = [case for case in ElementTree.parse(results).iter("testcase") if case.find("skipped") is None]
     assert cases, f"No cocotb tests ran in {test}"
@@ -106,6 +113,7 @@ async def reset(dut: object) -> None:
 async def clock(dut: object) -> None:
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start(start_high=False))
     await Timer(1, unit="ns")
+    check(dut, **json.loads(os.environ["PARAMETERS"]))
 
 
 async def start(dut: object) -> None:
@@ -224,9 +232,17 @@ def sample(dut: object, *names: str) -> tuple[int, ...]:
 class Source:
     """Respond to paired luma and chroma reads and check the raster address sequence."""
 
-    def __init__(self, planes: tuple["np.ndarray", ...]) -> None:
+    def __init__(self, planes: tuple["np.ndarray", ...], crop: int = 0) -> None:
         self.width = planes[0].shape[1] // 16
+        self.height = planes[0].shape[0] - crop
         self.planes = planes
+        if crop:
+            import numpy as np
+
+            self.planes = tuple(
+                np.pad(p[:-n], ((0, n), (0, 0)), mode="edge")
+                for p, n in zip(planes, (crop, crop // 2, crop // 2), strict=True)
+            )
         self.count = 0
 
     def words(self, n: int) -> list[int]:
@@ -246,8 +262,8 @@ class Source:
             n, k = divmod(self.count, 128)
             y, x = divmod(n, self.width)
             row, col = divmod(k, 8)
-            yr, yc = 16 * y + row, 16 * x + 2 * col
-            cr, cc = 8 * y + row % 8, 8 * x + col
+            yr, yc = min(16 * y + row, self.height - 1), 16 * x + 2 * col
+            cr, cc = min(8 * y + row % 8, self.height // 2 - 1), 8 * x + col
             check(dut, ry_addr=yr * 16 * self.width + yc, rc_addr=cr * 8 * self.width + cc, rc_is_cr=k >= 64)
             luma = pack(self.planes[0][yr, yc : yc + 2], 8)
             chroma = self.planes[1 + k // 64][cr, cc]

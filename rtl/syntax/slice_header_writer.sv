@@ -16,14 +16,17 @@
 
 `default_nettype none
 
-module slice_header_writer (
+module slice_header_writer #(
+    // Width of the macroblock address, at most 13. The chunker takes codes of up to 28 bits.
+    parameter int ADDR_W = 12
+) (
     // Rising-edge clock, synchronous reset and one-clock request.
     input  wire        clk,
     input  wire        rst,
     input  wire        start,
 
     // Picture identifiers and the difference between the slice QP and the PPS initial QP.
-    input  wire [11:0]      first_mb_in_slice,
+    input  wire [ADDR_W-1:0] first_mb_in_slice,
     input  wire             unfiltered_top,
     input  wire             frame_is_p,
     input  wire  [3:0]      frame_num,
@@ -37,11 +40,15 @@ module slice_header_writer (
     output logic [7:0] wr_data
 );
 
+    if (ADDR_W < 1 || ADDR_W > 13) begin : g_address
+        $fatal(1, "slice_header_writer: ADDR_W is %0d, not a number from 1 to 13", ADDR_W);
+    end
+
     // ---- Header fields ----
     // Keep the accepted picture settings while the fields pass through the bit writer.
     logic             first_slice_q;
     logic [4:0]       addr_n_q;
-    logic [12:0]      addr_code_q;
+    logic [ADDR_W:0]  addr_code_q;
     logic             unfiltered_q;
     logic             frame_is_p_q;
     logic [3:0]       frame_num_q;
@@ -50,8 +57,8 @@ module slice_header_writer (
 
     // Register the address code and length before the chunker's variable shift.
     logic [5:0] addr_n;
-    logic [24:0] addr_code;
-    expgolomb_ue #(.VAL_W(12), .CODE_W(25)) u_address (
+    logic [2*ADDR_W:0] addr_code;
+    expgolomb_ue #(.VAL_W(ADDR_W), .CODE_W(2 * ADDR_W + 1)) u_address (
         .value(first_mb_in_slice), .n_bits(addr_n), .code(addr_code)
     );
 
@@ -193,7 +200,7 @@ module slice_header_writer (
             if ((state == S_IDLE || state == S_DONE) && start) begin
                 first_slice_q <= first_mb_in_slice == 0;
                 addr_n_q <= addr_n[4:0];
-                addr_code_q <= addr_code[12:0];
+                addr_code_q <= addr_code[ADDR_W:0];
                 unfiltered_q <= unfiltered_top;
                 frame_is_p_q <= frame_is_p;
                 frame_num_q <= frame_num;

@@ -4,11 +4,10 @@
 // Delay source requests until the adapter can safely prefetch two macroblocks ahead.
 // At picture start the adapter can fetch the first two macroblocks. Wait for prime_ok
 // before starting it. A grant for macroblock k lets it fetch k+2, up to the picture end.
-// P pictures also require the reference window for each of these rows.
 //
 // Hold the request and coordinates through delivery. The gate passes the request in
 // the clock that enough rows are ready. Delivery of the last macroblock of a row
-// pulses release one clock later. The reference cache retains the next row's search margin.
+// pulses release one clock later.
 `default_nettype none
 module mb_row_gate #(
     parameter int W_MBS = 80,
@@ -18,7 +17,6 @@ module mb_row_gate #(
 ) (
     input  wire              clk,
     input  wire              rst,
-    input  wire              frame_is_p,
     // Raster request from the core.
     input  wire              core_src_req,
     input  wire [MB_X_W-1:0] core_src_mb_x,
@@ -26,12 +24,10 @@ module mb_row_gate #(
     // Request to the source adapter and delivery back to the core.
     output wire              adapter_src_req,
     input  wire              adapter_src_valid,
-    // Counts of complete macroblock rows from the top of the picture.
+    // Count of complete macroblock rows from the top of the picture.
     input  wire [MB_Y_W:0]   src_rows_ready,
-    input  wire [MB_Y_W:0]   ref_rows_ready,
     output wire              prime_ok,
-    output logic             src_row_release,
-    output logic             ref_row_release
+    output logic             src_row_release
 );
     // ---- Rows needed after this grant ----
     // Two macroblocks ahead can be in the following row.
@@ -45,22 +41,17 @@ module mb_row_gate #(
     end
 
     wire src_ok = (MB_Y_W+2)'(src_rows_ready) >= need;
-    wire ref_ok = !frame_is_p || (MB_Y_W+2)'(ref_rows_ready) >= need;
-    assign adapter_src_req = core_src_req && src_ok && ref_ok;
+    assign adapter_src_req = core_src_req && src_ok;
 
-    assign prime_ok = int'(src_rows_ready) >= 1
-                      && (!frame_is_p || int'(ref_rows_ready) >= 1);
+    assign prime_ok = src_rows_ready != 0;
 
     // ---- Row release ----
-    // At delivery the source is in a slot and any motion search for this macroblock is complete.
+    // The source slot holds the final macroblock before its strip is released.
     always_ff @(posedge clk) begin
         if (rst) begin
             src_row_release <= 1'b0;
-            ref_row_release <= 1'b0;
         end else begin
             src_row_release <= adapter_src_valid && int'(core_src_mb_x) == W_MBS-1;
-            ref_row_release <= adapter_src_valid && int'(core_src_mb_x) == W_MBS-1
-                               && frame_is_p;
         end
     end
 endmodule

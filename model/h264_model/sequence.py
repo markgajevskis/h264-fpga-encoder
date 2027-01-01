@@ -20,16 +20,16 @@ MIN_WIDTH_MBS = 4
 MAX_WIDTH_MBS = 126
 MIN_HEIGHT_MBS = 3
 MAX_HEIGHT_MBS = 543
-MAX_MACROBLOCKS = 4096
+MAX_MACROBLOCKS = 8192
 
 
 def check_size(width: int, height: int) -> None:
-    """Check luma dimensions in pixels against the hardware limits."""
-    if width % 16 or height % 16:
-        raise ValueError("width and height must be multiples of 16")
-    w, h = int(width) // 16, int(height) // 16
-    if not MIN_WIDTH_MBS <= w <= MAX_WIDTH_MBS or w % 2:
-        raise ValueError(f"width in macroblocks must be even and between {MIN_WIDTH_MBS} and {MAX_WIDTH_MBS}")
+    """Check the visible luma dimensions in pixels against the hardware limits."""
+    if width % 32 or height % 2:
+        raise ValueError("width must be a multiple of 32 and height must be even")
+    w, h = int(width) // 16, (int(height) + 15) // 16
+    if not MIN_WIDTH_MBS <= w <= MAX_WIDTH_MBS:
+        raise ValueError(f"width in macroblocks must be between {MIN_WIDTH_MBS} and {MAX_WIDTH_MBS}")
     if not MIN_HEIGHT_MBS <= h <= MAX_HEIGHT_MBS:
         raise ValueError(f"height in macroblocks must be between {MIN_HEIGHT_MBS} and {MAX_HEIGHT_MBS}")
     if w * h > MAX_MACROBLOCKS:
@@ -58,7 +58,11 @@ class PictureRequest:
 
 @dataclass
 class SequenceResult:
-    """Annex B bytes, picture boundaries and filtered 4:2:0 reference pictures."""
+    """Annex B bytes, picture boundaries and filtered 4:2:0 reference pictures.
+
+    The reference pictures hold whole macroblocks. For a height that is no multiple of 16 they
+    end with lines that a decoder cuts off before display.
+    """
 
     stream: bytes
     pictures: list[bytes]
@@ -115,7 +119,7 @@ def _check_numbers(req: PictureRequest, previous: PictureRequest | None, last_id
         raise ValueError("idr_pic_id must differ from the previous IDR picture's idr_pic_id")
 
 
-def _check_planes(frame: Planes, reference: Planes | None) -> None:
+def _check_planes(frame: Planes, shape: tuple[int, int] | None) -> None:
     if not isinstance(frame, (tuple, list)) or len(frame) != 3:
         raise ValueError("a frame must contain three planes (Y, Cb, Cr)")
     if any(not isinstance(p, np.ndarray) or p.ndim != 2 or p.dtype != np.uint8 for p in frame):
@@ -124,13 +128,28 @@ def _check_planes(frame: Planes, reference: Planes | None) -> None:
     check_size(w, h)
     if frame[1].shape != (h // 2, w // 2) or frame[2].shape != frame[1].shape:
         raise ValueError("4:2:0 requires Cb and Cr at half the luma width and height")
-    if reference and reference[0].shape != (h, w):
+    if shape and shape != (h, w):
         raise ValueError("all pictures must have the same size")
+
+
+def _whole_macroblocks(frame: Planes) -> tuple[Planes, int]:
+    """Repeat the last line of each plane up to a multiple of 16 luma lines and count the luma copies."""
+    copies = -frame[0].shape[0] % 16
+    if not copies:
+        return frame, 0
+    luma, cb, cr = frame
+    return (
+        np.pad(luma, ((0, copies), (0, 0)), "edge"),
+        np.pad(cb, ((0, copies // 2), (0, 0)), "edge"),
+        np.pad(cr, ((0, copies // 2), (0, 0)), "edge"),
+    ), copies
 
 
 def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]) -> SequenceResult:
     """Encode one frame per port request, starting with an IDR picture.
 
+    The height can be any even number within the limits of check_size. The encoder repeats the last
+    line to fill the last macroblock row and tells the decoder to cut the copies off.
     The input QP saturates to 10 through 51. A transition into rate control
     starts a fresh history. A gap drains the buffer at the preceding rate.
     """
@@ -142,6 +161,7 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
     chroma_qp_offset = 0
     pictures = []
     reconstruction = []
+    shape = None
     reference = None
     controller = None
     for frame, req in zip_longest(frames, requests):
@@ -151,27 +171,27 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
         _check_numbers(req, previous, last_idr)
         if not req.frame_is_p:
             last_idr = req.idr_pic_id
-        _check_planes(frame, reference)
+        _check_planes(frame, shape)
+        shape = frame[0].shape
+        source, crop_bottom = _whole_macroblocks(frame)
+        height, width = (n // 16 for n in source[0].shape)
         qp = min(51, max(10, req.qp))
         slice_qp = qp
         if req.rate is None:
             controller = None
         else:
             if controller is None:
-                h, w = frame[0].shape
-                controller = RateController(w // 16, h // 16)
+                controller = RateController(width, height)
             if req.rc_reset:
                 controller.reset()
             controller.leave_out(req.frame_gap)
             slice_qp = controller.start_picture(not req.frame_is_p, req.rate, qp)
-        layout = PictureRows(
-            frame[0].shape[0] // 16, req.slice_rows, req.refresh_rows if req.frame_is_p else 0, refresh_start
-        )
+        layout = PictureRows(height, req.slice_rows, req.refresh_rows if req.frame_is_p else 0, refresh_start)
         refresh_start = layout.next_start
         if layout.carries_pps(req.frame_is_p):
             chroma_qp_offset = limit_chroma_qp_offset(qp, req.chroma_qp_offset)
         unit, reference = encode_picture(
-            frame,
+            source,
             reference if req.frame_is_p else None,
             req.frame_num,
             req.idr_pic_id,
@@ -181,6 +201,7 @@ def encode_pictures(frames: Iterable[Planes], requests: Iterable[PictureRequest]
             layout,
             req.drop,
             chroma_qp_offset,
+            crop_bottom,
         )
         if controller:
             controller.end_picture(len(unit))

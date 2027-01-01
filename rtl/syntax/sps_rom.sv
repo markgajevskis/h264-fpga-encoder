@@ -2,20 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // sps_rom emits the H.264 sequence parameter set (SPS) payload, including trailing bits.
-// The picture dimensions determine the bytes at elaboration. The SPS selects Constrained
-// Baseline, progressive frames, four-bit frame numbers, picture order count type 2 and one
-// reference picture. The level follows from the dimensions alone, not from any rate.
+// The coded dimensions and CROP_BOTTOM, the luma lines that a decoder cuts off at the bottom,
+// determine the bytes at elaboration. The SPS selects Constrained Baseline, progressive
+// frames, four-bit frame numbers, picture order count type 2 and one reference picture.
+// The level follows from the coded dimensions alone, not from any rate.
 //
 // Pulse start while idle or on done. Take N_BYTES consecutive bytes starting one clock
 // later. There is no ready input. The counter continues after the last byte and pulses
-// done at DONE_AT clocks from start. At 80 by 45 macroblocks, clocks 1..8 carry
-// 0x42C01FDA014016E4 and done pulses at clock 21.
+// done at DONE_AT clocks from start. At 80 by 45 macroblocks without cropping, clocks 1..8
+// carry 0x42C01FDA014016E4 and done pulses at clock 21.
 
 `default_nettype none
 
 module sps_rom #(
     parameter int W_MBS = 80,
-    parameter int H_MBS = 45
+    parameter int H_MBS = 45,
+    parameter int CROP_BOTTOM = 0
 ) (
     // Rising-edge clock and synchronous reset.
     input  wire        clk,
@@ -73,12 +75,17 @@ module sps_rom #(
     localparam int unsigned MID_N = 9;
     localparam int unsigned W_UE_N = ue_bit_len(W_MBS - 1);
     localparam int unsigned H_UE_N = ue_bit_len(H_MBS - 1);
-    // The final 11001 selects frames only, direct 8x8 inference, no cropping and no
-    // video usability information. Its last one is the stop bit. Pad with zeros.
-    localparam int unsigned BITS_BEFORE_PAD = HDR_N + MID_N + W_UE_N + H_UE_N + 4 + 1;
+    // The end selects frames only, direct 8x8 inference, cropping or not and no video usability
+    // information. Its last one is the stop bit. Cropping has four offsets: zero for left, right and
+    // top, and the bottom offset in steps of two luma lines. Pad with zeros.
+    localparam int unsigned CROP_UE_N = ue_bit_len(CROP_BOTTOM / 2);
+    localparam int unsigned END_N = CROP_BOTTOM == 0 ? 5 : 6 + CROP_UE_N + 2;
+    localparam int unsigned END_CODE = CROP_BOTTOM == 0 ? 32'b11001 :
+        (32'b111111 << (CROP_UE_N + 2)) | (32'(CROP_BOTTOM / 2 + 1) << 2) | 32'b01;
+    localparam int unsigned BITS_BEFORE_PAD = HDR_N + MID_N + W_UE_N + H_UE_N + END_N;
     localparam int unsigned PAD_N  = (8 - (BITS_BEFORE_PAD % 8)) % 8;
-    localparam int unsigned TAIL_N = 4 + 1 + PAD_N;
-    localparam int unsigned TAIL_CODE = 32'd25 << PAD_N;
+    localparam int unsigned TAIL_N = END_N + PAD_N;
+    localparam int unsigned TAIL_CODE = END_CODE << PAD_N;
     localparam int unsigned RBSP_BITS = BITS_BEFORE_PAD + PAD_N;
     localparam int unsigned N_BYTES = RBSP_BITS / 8;
 
@@ -92,8 +99,9 @@ module sps_rom #(
     localparam int N_CNT = 1 << CNT_W;
 
     // Each dimension code has odd length, at most 27 bits under the field width check.
-    // The two field limits give a conservative bound of 24 + 9 + 2*27 + 5 bits before padding.
-    localparam int MAX_BYTES = 12;
+    // The field limits give a conservative bound of 24 + 9 + 2*27 + 5 bits before padding, with
+    // cropping 10 more.
+    localparam int MAX_BYTES = CROP_BOTTOM == 0 ? 12 : 13;
     localparam int RW = 8 * MAX_BYTES;
 
     // Pack the raw byte sequence payload (RBSP) with byte zero at the high end.
@@ -117,6 +125,10 @@ module sps_rom #(
     if (LEVEL_IDC == 0) begin : g_bad_level
         $fatal(1, "sps_rom: %0d x %0d macroblocks exceed the limits of Level 5.1", W_MBS, H_MBS);
         invalid_sps_level reject();
+    end
+    if (CROP_BOTTOM < 0 || CROP_BOTTOM > 14 || CROP_BOTTOM % 2 != 0) begin : g_bad_crop
+        $fatal(1, "sps_rom: cannot cut off %0d lines, only an even number up to 14", CROP_BOTTOM);
+        invalid_sps_crop reject();
     end
     if (W_UE_N > 28 || H_UE_N > 28) begin : g_bad_field
         $fatal(1, "sps_rom: dimension code exceeds 28 bits");

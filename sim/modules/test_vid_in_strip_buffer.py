@@ -4,6 +4,7 @@
 from random import Random
 
 import cocotb
+import pytest
 from bench import check, drive, ready, reset, run, start, tick
 from cocotb.triggers import Timer
 
@@ -11,8 +12,10 @@ W, H = 64, 80
 LINES = 34
 
 
-def test_vid_in_strip_buffer() -> None:
-    run(__file__, "ring_ram", W_MBS=W // 16, H_MBS=H // 16, STRIP_LINES=LINES)
+@pytest.mark.parametrize(("crop", "ring"), [(0, LINES), (14, LINES), (14, 40)])
+def test_vid_in_strip_buffer(crop: int, ring: int) -> None:
+    rows = 3 if crop else H // 16
+    run(__file__, "ring_ram", W_MBS=W // 16, H_MBS=rows, STRIP_LINES=ring, CROP_BOTTOM=crop)
 
 
 async def picture(dut: object, rng: Random) -> None:
@@ -75,10 +78,73 @@ async def picture(dut: object, rng: Random) -> None:
     raise AssertionError("strip timeout")
 
 
+async def send(dut: object, first: int, beats: int) -> None:
+    for i in range(beats):
+        drive(dut, s_tvalid=1, s_tuser=i == 0, s_tlast=(i + 1) % (W // 2) == 0, s_tdata=first + i)
+        await Timer(1, unit="ns")
+        check(dut, s_tready=1, src_rows_ready=i // (12 * W), fault=0)
+        await tick(dut)
+
+
+async def short_picture(dut: object, first: int, following: bool) -> None:
+    """The buffer has room for the 34 visible lines. Hold the next picture until the final release."""
+    beats = LINES * W * 3 // 4
+    await send(dut, first, beats)
+    check(dut, s_tready=0, src_rows_ready=3, fault=0)
+    # The picture can wait intact before the reader starts.
+    drive(dut, s_tvalid=following, s_tuser=1, s_tlast=0, s_tdata=4096)
+    drive(dut, ry_valid=1, ry_addr=0, rd_check=1)
+    await tick(dut)
+    check(dut, ry_data=first, fault=0)
+    drive(dut, ry_addr=W * LINES - 2)
+    await tick(dut)
+    check(dut, ry_data=first + beats - 1, fault=0)
+    drive(dut, ry_valid=0)
+
+
+async def cropped(dut: object) -> None:
+    # Reset in the last luma pair, after its even line, after its CbCr line, and while the next picture waits.
+    line, beats = W // 2, LINES * W * 3 // 4
+    for n, sent in enumerate((beats - 3 * line + 5, beats - 2 * line + 5, beats - 5, beats)):
+        await send(dut, 9000 + n, sent)
+        drive(dut, s_tvalid=1, s_tuser=sent == beats, s_tlast=0)
+        await tick(dut)
+        drive(dut, s_tvalid=0)
+        await reset(dut)
+        await Timer(1, unit="ns")
+        check(dut, s_tready=1, src_rows_ready=0, fault=0)
+        await short_picture(dut, 100 * n, False)
+        drive(dut, src_row_release=1)
+        for _ in range(3):
+            await tick(dut)
+        drive(dut, src_row_release=0)
+    # The first and second pair below the picture, and the last one of the strip.
+    missing = [("ry", W * LINES), ("ry", W * LINES + 2), ("ry", W * 48 - 2)]
+    missing += [("rc", W * LINES // 4), ("rc", W * LINES // 4 + 1), ("rc", W * 48 // 4 - 1)]
+    for plane, address in missing:
+        await short_picture(dut, 0, True)
+        drive(dut, src_row_release=1)
+        for _ in range(3):
+            check(dut, s_tready=0, src_rows_ready=3, fault=0)
+            await tick(dut)
+        drive(dut, src_row_release=0)
+        check(dut, s_tready=1, src_rows_ready=0, fault=0)
+        await short_picture(dut, 4096, False)
+        # Its strip is complete and still owned.
+        drive(dut, **{f"{plane}_valid": 1, f"{plane}_addr": address})
+        await tick(dut)
+        check(dut, fault=1)
+        drive(dut, ry_valid=0, rc_valid=0)
+        await reset(dut)
+
+
 @cocotb.test()
 async def wrap(dut: object) -> None:
     rng = Random(87)
     await start(dut)
+    if int(dut.CROP_BOTTOM.value):
+        await cropped(dut)
+        return
     for _ in range(2):
         await picture(dut, rng)
     drive(dut, s_tvalid=0, ry_valid=0, rc_valid=0, src_row_release=0)

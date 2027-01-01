@@ -131,6 +131,13 @@ def picture_requests(
     ]
 
 
+def _copy_planes(frame: Planes) -> Planes:
+    """Copy the arrays of a frame. What is not a frame stays as it is, and encode_pictures refuses it."""
+    if not isinstance(frame, (tuple, list)):
+        return frame
+    return tuple(np.array(plane) if isinstance(plane, np.ndarray) else plane for plane in frame)
+
+
 def encode_sequence(
     frames: Iterable[Planes],
     qp: int = 30,
@@ -147,7 +154,9 @@ def encode_sequence(
 ) -> SequenceResult:
     """Encode Y, Cb, Cr frames at constant QP or a target bitrate in bit/s.
 
-    Each plane is a 2-D uint8 array. Luma dimensions are multiples of 16.
+    Each plane is a 2-D uint8 array. The luma width is a multiple of 32 and the luma height even.
+    The number of pictures must be known first, so the pictures of an iterator are copied. For a long
+    stream call encode_pictures with a request for each picture.
     Both row counts are in macroblock rows. Zero disables each feature.
     The Cb and Cr offset ranges from -12 to 12 and keeps chroma QP at least 4.
     Set drop to remove sparse unit levels from inter luma.
@@ -159,7 +168,8 @@ def encode_sequence(
     if not isinstance(frames, Iterable):
         raise ValueError("frames must be an iterable of Y, Cb, Cr pictures")
     if not isinstance(frames, Sized):
-        frames = list(frames)
+        # The number of pictures must be known first, and a generator can fill the same arrays again.
+        frames = [_copy_planes(frame) for frame in frames]
     requests = video_requests(
         len(frames),
         qp,

@@ -5,18 +5,20 @@ from collections import deque
 from random import Random
 
 import cocotb
-from bench import check, drive, pack, ready, reset, run, start, tick
+import pytest
+from bench import check, drive, pack, ready, reset, run, sample, start, tick
 from cocotb.triggers import Timer
 
 N = 3
-DEPTH = 3
 
 
-def test_mem_burst_arbiter() -> None:
-    run(__file__, "mem_burst_pkg", N_CLIENTS=N, TAG_DEPTH=DEPTH)
+@pytest.mark.parametrize("depth", [3, 16])
+def test_mem_burst_arbiter(depth: int) -> None:
+    run(__file__, "mem_burst_pkg", N_CLIENTS=N, TAG_DEPTH=depth)
 
 
 async def traffic(dut: object, rng: Random, abort: bool) -> None:
+    (depth,) = sample(dut, "TAG_DEPTH")
     commands = []
     for client in range(N):
         items = []
@@ -44,7 +46,7 @@ async def traffic(dut: object, rng: Random, abort: bool) -> None:
         grant = client is not None and not writes
         if grant:
             write, addr, length = heads[client]
-            grant = (len(responses) if write else sum(beat[-1] for beat in reads)) < DEPTH
+            grant = (len(responses) if write else sum(beat[-1] for beat in reads)) < depth
             full |= not grant
         cmd_ready = ready(rng)
         wready = ready(rng)

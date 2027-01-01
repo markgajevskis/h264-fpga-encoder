@@ -5,7 +5,21 @@ from random import Random
 
 import cocotb
 import numpy as np
-from bench import SEARCH_MODULES, Source, block_words, check, drive, pack, ready, reset, run, start, tick
+import pytest
+from bench import (
+    SEARCH_MODULES,
+    Source,
+    block_words,
+    check,
+    drive,
+    pack,
+    ready,
+    reset,
+    run,
+    sample,
+    start,
+    tick,
+)
 from cocotb.triggers import Timer
 from h264_model.interpolation import Reference, chroma_block
 from h264_model.motion_search import WEIGHT, search
@@ -15,9 +29,10 @@ from h264_model.rows import PictureRows, Row
 W, H = 4, 3
 
 
-def test_ref_mb_source_stream() -> None:
+@pytest.mark.parametrize("crop", [0, 8])
+def test_ref_mb_source_stream(crop: int) -> None:
     modules = ("slice_rows_pkg", "slice_rows", "mb_source_stream", "p16_subpel_search", *SEARCH_MODULES)
-    run(__file__, *modules, W_MBS=W, H_MBS=H)
+    run(__file__, *modules, W_MBS=W, H_MBS=H, CROP_BOTTOM=crop)
 
 
 async def picture(
@@ -32,30 +47,41 @@ async def picture(
     memory = [pack(word, 8) for plane in planes for word in plane.reshape(-1, 16)]
     current = tuple(pixels.integers(256, size=p.shape) for p in planes)
     current[0][:16, :16] = ref.block(0, 0, (12, 4))
-    src = Source(current)
+    src = Source(current, int(dut.CROP_BOTTOM.value))
     grid = [[None] * W for _ in range(H)]
     base = 51 if inter else 0
-    drive(dut, frame_start=1, frame_is_p=inter, base_qp=base, reference_valid=1, src_req=0)
+    # Hold the first search until both source blocks are buffered. I pictures need no reference.
+    drive(dut, frame_start=1, frame_is_p=inter, base_qp=base, reference_valid=1, src_req=0, ref_ready=0)
     await tick(dut)
     drive(dut, frame_start=0, base_qp=31, frame_is_p=not inter)
     first = None
     requests = primes = cycle = 0
+    resume, late = 300, False
 
     async def step() -> None:
-        nonlocal first, requests, primes, cycle
+        nonlocal first, requests, primes, cycle, resume, late
         check(dut, fault=0, source_order_fault=0)
         primes += int(dut.prime_done.value)
         request = int(dut.ref_rd_valid.value)
         if request:
-            assert inter
+            assert inter and cycle >= resume
             if first is None:
                 first = cycle
-            addr = int(dut.ref_rd_addr.value)
-            assert addr % 4 == 0
+                assert not late or first == resume + 4
+                late = False
+            plane, row, col = sample(dut, "ref_rd_plane", "ref_rd_row", "ref_rd_col")
+            stride = W // 2 if plane else W
+            assert row < H * (8 if plane else 16) and col < stride
+            addr = (0, 16, 20)[plane] * W * H + row * stride + col
             requests += 1
+            # Between two rows the reference arrives late. The next search waits for nothing else.
+            if requests == 234 and n % W == W - 1:
+                resume, late = cycle + 600, True
+        check(dut, ref_rd_last=request and requests == 234)
         await src.step(dut)
-        drive(dut, ref_rd_data_valid=request, ref_rd_beat=memory[addr // 4] if request else 0)
+        drive(dut, ref_rd_data_valid=request, ref_rd_beat=memory[addr] if request else 0)
         cycle += 1
+        drive(dut, ref_ready=inter and cycle >= resume)
 
     qp = 0
     predictor = ZERO
@@ -65,7 +91,7 @@ async def picture(
         row = plan.rows[y]
         following = plan.rows[y + 1] if y + 1 < H else Row(slice_start=True)
         candidate = inter and not row.refresh
-        block = current[0][16 * y : 16 * y + 16, 16 * x : 16 * x + 16]
+        block = src.planes[0][16 * y : 16 * y + 16, 16 * x : 16 * x + 16]
         mv, sad = ZERO, 0
         if inter:
             mv, sad = search(ref, x * 16, y * 16, block, predictor, WEIGHT[qp], row.limit_mv)
@@ -75,7 +101,7 @@ async def picture(
             src_mb_x=x,
             src_mb_y=y,
         )
-        for t in range(1200):
+        for t in range(1400):
             # Keep predictor slot zero leased through the following search and into its next use.
             release = inter and n == 2 and t == 600
             drive(dut, src_req=t >= 3, pred_release=release, pred_release_slot=0)

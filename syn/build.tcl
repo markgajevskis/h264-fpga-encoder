@@ -11,6 +11,8 @@
 #   part    default xc7a100tcsg324-1
 #   period  period of clk in ns (default 10.0)
 #   axi_period  period of axi_clk in ns (default: that of clk)
+#   generics  parameters of the top module, a list (default: none). For 1920x1080
+#             "generics=W_MBS=120 H_MBS=68 CROP_BOTTOM=8 PIC1_BASE=28'h0300000"
 #   route   0: synthesis only (default). 1: also place and route. A timing
 #           constraint that is not met is then an error
 #   margin  extra setup time in ns that placement and routing aim at (default
@@ -22,7 +24,7 @@
 # setup and hold slack. The exit code is 1 after an error; a critical warning
 # counts as one, because Vivado goes on without a constraint that it refuses.
 
-array set opt {top h264_enc_720p part xc7a100tcsg324-1 period 10.0 axi_period "" route 0 margin 0.15 out ""}
+array set opt {top h264_enc_720p part xc7a100tcsg324-1 period 10.0 axi_period "" route 0 margin 0.15 out "" generics ""}
 foreach arg $argv {
     if {![regexp {^(\w+)=(.+)$} $arg -> name value] || ![info exists opt($name)]} {
         error "unknown argument: $arg"
@@ -51,8 +53,10 @@ close $fd
 read_xdc -mode out_of_context [file join $opt(out) clocks.xdc]
 if {$axi4} { read_xdc -mode out_of_context [file join $here h264_enc_720p_axi4.xdc] }
 
+set params {}
+if {$opt(generics) ne ""} { set params [list -generic $opt(generics)] }
 synth_design -mode out_of_context -top $opt(top) -part $opt(part) \
-    -flatten_hierarchy none -directive AlternateRoutability
+    -flatten_hierarchy none -directive AlternateRoutability {*}$params
 # Clock buffers for the delay of the clock nets, on parts that have these sites.
 foreach {port site} {clk BUFGCTRL_X0Y0 axi_clk BUFGCTRL_X0Y1} {
     if {[llength [get_ports -quiet $port]] && [llength [get_sites -quiet $site]]} {
@@ -78,7 +82,8 @@ proc count {area name} {
 }
 set wns [get_property SLACK [get_timing_paths -setup]]
 set whs [get_property SLACK [get_timing_paths -hold]]
-puts "RESULT top=$opt(top) part=$opt(part) period=$opt(period)[expr {$axi4 ? " axi_period=$opt(axi_period)" : ""}]\
+puts "RESULT top=$opt(top) part=$opt(part)[expr {$opt(generics) ne "" ? " generics={$opt(generics)}" : ""}]\
+period=$opt(period)[expr {$axi4 ? " axi_period=$opt(axi_period)" : ""}]\
 [expr {$opt(route) ? {routed} : {synthesised}}]:\
 LUT [count $area {(?:Slice|CLB) LUTs}], FF [count $area {Register as Flip Flop}],\
 DSP [count $area DSPs], block RAM [count $area {Block RAM Tile}],\

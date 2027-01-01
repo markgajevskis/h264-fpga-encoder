@@ -5,11 +5,13 @@
 // For each pair of luma lines send the even line, a line of Cb/Cr pairs, then the odd
 // line. Each line has W/2 beats, low byte first. Mark only the first beat of the picture
 // with s_tuser and the last of each line with s_tlast. Hold a valid beat until ready.
+// A picture ends CROP_BOTTOM lines before the end of its last strip.
 //
-// A strip becomes readable after its sixteenth luma line. Read only complete, unreleased
-// strips. Addresses count bytes from the start of each plane. An even luma address returns
-// two bytes one clock later and the result holds between reads. Chroma reads both planes
-// every clock with the same latency. Only rc_valid updates the plane selection.
+// A strip becomes readable after its sixteenth luma line, the last one after the last line
+// of the picture. Read only received lines of complete, unreleased strips. Addresses count
+// bytes from the start of each plane. An even luma address returns two bytes one clock
+// later and the result holds between reads. Chroma reads both planes every clock with the
+// same latency. Only rc_valid updates the plane selection.
 //
 // Pulse src_row_release after the last use of a strip. Its space becomes available next
 // clock. The final release enables the next picture and clears src_rows_ready. Framing,
@@ -20,8 +22,10 @@ module vid_in_strip_buffer #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
     parameter int STRIP_LINES = 40,
+    parameter int CROP_BOTTOM = 0,
     localparam int W = W_MBS * 16,
     localparam int H = H_MBS * 16,
+    localparam int LINES = H - CROP_BOTTOM,
     localparam int YA = $clog2(W * H),
     localparam int CA = $clog2((W/2) * (H/2)),
     localparam int MB_Y_W = ($clog2(H_MBS) > 1) ? $clog2(H_MBS) : 1
@@ -117,9 +121,9 @@ module vid_in_strip_buffer #(
         if (rc_valid)
             rd_iscr_q <= rc_is_cr;
 
-    wire y_bad = !frame_active || ry_addr[0] || int'(ry_addr) >= W*H
+    wire y_bad = !frame_active || ry_addr[0] || int'(ry_addr) >= W*LINES
                  || int'(ry_addr) < int'(y_lo) || int'(ry_addr) >= int'(y_hi);
-    wire c_bad = !frame_active || int'(rc_addr) >= (W/2)*(H/2)
+    wire c_bad = !frame_active || int'(rc_addr) >= (W/2)*(LINES/2)
                  || int'(rc_addr) < int'(c_lo) || int'(rc_addr) >= int'(c_hi);
 
     // ---- Picture and strip boundaries ----
@@ -165,12 +169,12 @@ module vid_in_strip_buffer #(
                         chroma_line <= 1'b1;
                     end else begin
                         wr_row <= wr_row + 1'b1;
-                        if (wr_row[3:0] == 4'd15) begin
+                        if (wr_row[3:0] == 4'd15 || (CROP_BOTTOM != 0 && int'(wr_row) == LINES-1)) begin
                             completed <= completed + 1'b1;
                             y_hi <= y_hi + OW'(Y_ROW_BYTES);
                             c_hi <= c_hi + OW'(C_ROW_BYTES);
                         end
-                        if (int'(wr_row) == H-1)
+                        if (int'(wr_row) == LINES-1)
                             input_done <= 1'b1;
                     end
                 end else begin

@@ -6,6 +6,7 @@
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from fractions import Fraction
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from h264_model import (
 )
 from h264_model.cli import main
 from h264_model.intra_decision import Planes
+from h264_model.picture import encode_picture
 from h264_model.video import RawVideo
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,6 +47,39 @@ def test_generator_of_gray_pictures() -> None:
         for plane, expected in zip(frame, _gray(), strict=True):
             np.testing.assert_array_equal(plane, expected)
             assert plane.dtype == np.uint8
+
+
+def test_generator_with_one_buffer() -> None:
+    levels = (20, 200, 90)
+
+    def pictures() -> Iterator[Planes]:
+        planes = _gray()
+        for level in levels:
+            for plane in planes:
+                plane[:] = level
+            yield planes
+
+    apart = [tuple(np.full_like(plane, level) for plane in _gray()) for level in levels]
+    assert encode_sequence(pictures()).stream == encode_sequence(apart).stream
+
+
+def test_generator_of_frames_with_more_than_planes() -> None:
+    class Frame(tuple):
+        """Three planes and the memory they came from."""
+
+    def pictures() -> Iterator[Frame]:
+        for _ in range(2):
+            frame = Frame(_gray())
+            frame.memory = memoryview(frame[0])
+            yield frame
+
+    assert encode_sequence(pictures()).pictures == [IDR, P]
+
+
+@pytest.mark.parametrize("frame", [7, _gray()[:2], [[0] * 64] * 48, (1, 2, 3)])
+def test_generator_of_something_else(frame: object) -> None:
+    with pytest.raises(ValueError, match="planes"):
+        encode_sequence(f for f in (frame,))
 
 
 def test_frame_num_wraps_without_a_second_idr() -> None:
@@ -115,9 +150,10 @@ def test_port_errors(requests: list[PictureRequest], message: str) -> None:
         (80, 48, "even"),
         (32, 48, "width"),
         (64, 32, "height"),
+        (64, 49, "even"),
         (2048, 48, "126"),
         (64, 544 * 16, "543"),
-        (1024, 1040, "4096"),
+        (1024, 2064, "8192"),
     ],
 )
 def test_picture_limits(width: int, height: int, message: str, tmp_path: Path) -> None:
@@ -129,7 +165,7 @@ def test_picture_limits(width: int, height: int, message: str, tmp_path: Path) -
 
 def test_geometry_and_plane_errors() -> None:
     y, u, v = _gray()
-    with pytest.raises(ValueError, match="multiples of 16"):
+    with pytest.raises(ValueError, match="multiple of 32"):
         encode_sequence([_gray(20)])
     with pytest.raises(ValueError, match="4:2:0"):
         encode_sequence([(y, u, y)])
@@ -141,6 +177,21 @@ def test_geometry_and_plane_errors() -> None:
         encode_pictures([_gray()], [])
     with pytest.raises(ValueError, match="at least one"):
         encode_pictures([], [])
+
+
+def test_picture_of_whole_macroblocks() -> None:
+    with pytest.raises(ValueError, match="whole macroblocks, not 64x34"):
+        encode_picture(_gray(height=34), None, 0, 0, 30, 30, None)
+    luma, cb, _ = _gray(height=48)
+    for wrong in (np.zeros((25, 32), np.uint8), np.zeros((24, 31), np.uint8)):
+        with pytest.raises(ValueError, match="4:2:0"):
+            encode_picture((luma, cb, wrong), None, 0, 0, 30, 30, None)
+
+
+@pytest.mark.parametrize("height", [34, 40, 48])
+def test_same_coded_height_is_not_enough(height: int) -> None:
+    with pytest.raises(ValueError, match="same size"):
+        encode_sequence([_gray(height=46), _gray(height=height)])
 
 
 def test_narrow_rate_period() -> None:
@@ -297,11 +348,11 @@ def test_rate_command_and_incomplete_picture(tmp_path: Path, capsys: pytest.Capt
 
 @pytest.mark.skipif(not (ROOT / "sim/vectors").is_dir(), reason="simulation vectors are optional")
 def test_simulation_vectors(tmp_path: Path) -> None:
-    """Compare control words, source, bitstream and reconstruction for both runs."""
+    """Compare control words, source, bitstream and reconstruction for the small vectors."""
     subprocess.run(
         [sys.executable, str(ROOT / "sim/make_vectors.py"), "small", "--out", str(tmp_path)], check=True
     )
-    for name in ("cqp_128x80", "rc_128x80"):
+    for name in ("cqp_128x80", "rc_128x80", "refresh_128x80", "chroma_128x80", "crop_128x72"):
         for suffix in (".txt", ".yuv", ".264", ".rec.yuv"):
             expected = ROOT / "sim/vectors" / (name + suffix)
             assert (tmp_path / expected.name).read_bytes() == expected.read_bytes()

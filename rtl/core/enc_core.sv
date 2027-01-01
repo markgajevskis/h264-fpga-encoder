@@ -29,6 +29,7 @@
 module enc_core #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
+    parameter int CROP_BOTTOM = 0,
     localparam int N_MBS = W_MBS * H_MBS,
     localparam int MB_X_W = ($clog2(W_MBS) > 1) ? $clog2(W_MBS) : 1,
     localparam int MB_Y_W = ($clog2(H_MBS) > 1) ? $clog2(H_MBS) : 1,
@@ -398,16 +399,16 @@ module enc_core #(
     logic [3:0] sh_wr_n;
     logic [7:0] sh_wr_data;
 
-    sps_rom #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_sps (
+    sps_rom #(.W_MBS(W_MBS), .H_MBS(H_MBS), .CROP_BOTTOM(CROP_BOTTOM)) u_sps (
         .clk(clk), .rst(sub_rst), .start(sps_start),
         .done(sps_done), .wr_valid(sps_wr_valid),
         .wr_data(sps_wr_data));
     pps_rom u_pps (.clk(clk), .rst(sub_rst), .start(pps_start),
         .qp(qp_q), .chroma_qp_offset(chroma_qp_offset_q), .done(pps_done),
         .wr_valid(pps_wr_valid), .wr_data(pps_wr_data));
-    slice_header_writer u_sh (.clk(clk), .rst(sub_rst), .start(sh_start),
+    slice_header_writer #(.ADDR_W(MB_IDX_W)) u_sh (.clk(clk), .rst(sub_rst), .start(sh_start),
         .frame_is_p(frame_is_p_q), .frame_num(frame_num_q),
-        .first_mb_in_slice(12'(first_mb_q)), .unfiltered_top(slice_unfiltered_q),
+        .first_mb_in_slice(first_mb_q), .unfiltered_top(slice_unfiltered_q),
         .idr_pic_id(idr_pic_id_q), .slice_qp_delta(slice_qp_delta_q),
         .done(sh_done),
         .wr_valid(sh_wr_valid), .wr_n(sh_wr_n), .wr_data(sh_wr_data));

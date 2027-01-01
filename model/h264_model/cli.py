@@ -50,7 +50,7 @@ def _check_paths(source: Path, output: Path, recon: Path | None) -> None:
 def main(argv: list[str] | None = None) -> int:
     """Encode a raw file and optionally save the decoded reference pictures."""
     parser = argparse.ArgumentParser(prog="h264-model", description=__doc__)
-    parser.add_argument("--size", type=_size, required=True, help="WIDTHxHEIGHT in multiples of 16")
+    parser.add_argument("--size", type=_size, required=True, help="visible WIDTHxHEIGHT, e.g. 1920x1080")
     parser.add_argument("--frames", type=int, help="number of pictures (default all)")
     parser.add_argument(
         "--qp", type=int, default=30, help="constant or initial QP from 10 to 51 (default 30)"
@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--qp-min", type=int, default=20, help="rate control lower limit (default 20)")
     parser.add_argument("--qp-max", type=int, default=44, help="rate control upper limit (default 44)")
-    parser.add_argument("--recon", type=Path, help="write decoded Y, Cb, Cr planes")
+    parser.add_argument("--recon", type=Path, help="write the decoded pictures at the visible size")
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -109,8 +109,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.recon is not None:
             args.recon.parent.mkdir(parents=True, exist_ok=True)
             with args.recon.open("wb") as stream:
-                for picture in result.reconstruction:
-                    for plane in picture:
+                for luma, cb, cr in result.reconstruction:
+                    for plane in (luma[:h], cb[: h // 2], cr[: h // 2]):
                         stream.write(plane.tobytes())
     except (OSError, ValueError) as error:
         print(f"h264-model: {error}", file=sys.stderr)

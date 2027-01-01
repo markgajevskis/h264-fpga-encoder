@@ -72,6 +72,24 @@ def test_parameter_sets_for_one_macroblock() -> None:
     assert pps(30) == bytes.fromhex("0000000168ce0472")
 
 
+def test_sps_1080p() -> None:
+    assert sps(120, 68, 8) == bytes.fromhex("00 00 00 01 67 42 c0 28 da 01 e0 08 9f 95")
+
+
+@pytest.mark.parametrize(
+    ("crop", "tail"),
+    [(0, "e4"), (2, "fe90"), (4, "fed0"), (6, "fe44"), (8, "fe54"), (10, "fe64"), (12, "fe74"), (14, "fe21")],
+)
+def test_sps_bottom_offset(crop: int, tail: str) -> None:
+    assert sps(4, 3, crop) == bytes.fromhex("000000016742c00bda11" + tail)
+
+
+@pytest.mark.parametrize("crop", [-2, 3, 16])
+def test_invalid_bottom_offset(crop: int) -> None:
+    with pytest.raises(ValueError, match="even and 0 to 14"):
+        sps(4, 3, crop)
+
+
 @pytest.mark.parametrize(
     ("width", "height", "level"), [(126, 3, 31), (4, 34, 11), (80, 45, 31), (8, 5, 11), (4, 543, 51)]
 )

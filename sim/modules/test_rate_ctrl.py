@@ -5,14 +5,15 @@ from dataclasses import asdict
 from random import Random
 
 import cocotb
+import pytest
 from bench import check, drive, ready, reset, run, start, tick
+from cocotb.utils import get_sim_steps, get_sim_time
 from h264_model.rate_control import BYTE_MAX, RateController, RateSettings
 
-W, H = 8, 5
 
-
-def test_rate_ctrl() -> None:
-    run(__file__, "rate_ctrl_segram", W_MBS=W, H_MBS=H)
+@pytest.mark.parametrize(("width", "height"), [(4, 3), (8, 5), (16, 512), (120, 68), (126, 65)])
+def test_rate_ctrl(width: int, height: int) -> None:
+    run(__file__, "rate_ctrl_segram", W_MBS=width, H_MBS=height)
 
 
 async def wait_update(dut: object) -> None:
@@ -24,6 +25,8 @@ async def wait_update(dut: object) -> None:
 
 
 async def picture(dut: object, rc: RateController, rng: Random, n: int) -> None:
+    width, height = int(dut.W_MBS.value), int(dut.H_MBS.value)
+    period = get_sim_steps(10, "ns")
     idr = n % 6 == 0
     gap = 255 if n == 7 else rng.choice([0, 0, 0, 1, 3])
     settings = RateSettings(
@@ -67,19 +70,22 @@ async def picture(dut: object, rc: RateController, rng: Random, n: int) -> None:
         raise AssertionError("picture setup timeout")
     check(dut, slice_qp=qp, mb_qp_valid=1)
     rows = []
+    reported = []
+    began = 0
     size = rng.randrange(1, 370)
     sent = 0
-    for row in range(H):
+    for row in range(height):
         rows.append(rc.row_qp(row))
-        for _ in range(W):
+        for col in range(width):
             for _ in range(rng.randrange(3)):
                 check(dut, mb_qp_valid=1, mb_qp=rows[-1])
                 await tick(dut)
             drive(dut, mb_accept=1)
+            began = began if col else get_sim_time("step")
             check(dut, mb_qp_valid=1, mb_qp=rows[-1])
             await tick(dut)
             drive(dut, mb_accept=0)
-        if row == H - 1 and n % 2:
+        if row == height - 1 and n % 2:
             drive(dut, au_byte=1)
             for _ in range(size):
                 await tick(dut)
@@ -87,23 +93,28 @@ async def picture(dut: object, rc: RateController, rng: Random, n: int) -> None:
             await tick(dut)
             drive(dut, au_done=0)
             sent = size
-        for col in range(W):
-            if not ready(rng) and col < W - 4:
+        for col in range(width):
+            if not ready(rng) and col < width - 4:
                 await tick(dut)
-            index = row * W + col
+            index = row * width + col
             a, b = rng.randrange(32), rng.randrange(110)
-            if n == 1:
+            if n == 1 or (width * height > 8000 and n == 3 and row % 5):
                 a = b = 65535
             if n % 5 == 0:
                 a = b = 0
             rc.report_macroblock(index, a + b)
+            reported.append(get_sim_time("step"))
             drive(dut, stats_valid=1, stats_mb_idx=index, stats_bits_header=a, stats_bits_texture=b)
             check(dut, update_done=0)
             await tick(dut)
             drive(dut, stats_valid=0)
-        if row < H - 1:
-            # Four further reports have followed the required one. Its issue clock is zero.
-            for _ in range(5, 16):
+        if row < height - 1:
+            # The QP of a row uses all reports but the four before it. Here the row before has been accepted in
+            # full before its reports come, and the QP follows 16 clocks after the last report it uses. With four
+            # columns it can also wait for the decision that began with the row before.
+            used = (row + 1) * width - 4
+            due = max(reported[used - 1] + 16 * period, began + 19 * period) if used else began + 12 * period
+            while get_sim_time("step") < due:
                 check(dut, mb_qp_valid=0)
                 await tick(dut)
             check(dut, mb_qp_valid=1)
@@ -133,9 +144,10 @@ async def picture(dut: object, rc: RateController, rng: Random, n: int) -> None:
 async def feedback(dut: object) -> None:
     rng = Random(464)
     await start(dut)
-    rc = RateController(W, H)
+    width, height = int(dut.W_MBS.value), int(dut.H_MBS.value)
+    rc = RateController(width, height)
     await wait_update(dut)
-    for n in range(24):
+    for n in range(4 if width * height > 8000 else 24):
         if n in (0, 11):
             drive(dut, pic_start=1)
             await tick(dut)

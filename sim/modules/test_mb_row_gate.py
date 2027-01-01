@@ -1,7 +1,6 @@
 # Copyright 2026 Mark Gajevskis
 # SPDX-License-Identifier: Apache-2.0
 
-from itertools import product
 from random import Random
 
 import cocotb
@@ -19,29 +18,28 @@ def test_mb_row_gate() -> None:
 async def lookahead(dut: object) -> None:
     rng = Random(87)
     await start(dut)
-    for inter in (0, 1):
+    for request in (0, 1):
         for k in range(W * H):
             y, x = divmod(k, W)
             ahead = min(k + 2, W * H - 1) // W
-            drive(dut, frame_is_p=inter, core_src_req=1, core_src_mb_x=x, core_src_mb_y=y)
-            pairs = list(product(range(H + 1), repeat=2))
-            rng.shuffle(pairs)
-            for src, ref in pairs:
-                drive(dut, src_rows_ready=src, ref_rows_ready=ref)
+            drive(dut, core_src_req=request, core_src_mb_x=x, core_src_mb_y=y)
+            rows = list(range(H + 1))
+            rng.shuffle(rows)
+            for src in rows:
+                drive(dut, src_rows_ready=src)
                 await Timer(100, unit="ps")
-                rows = min(src, ref) if inter else src
-                check(dut, prime_ok=rows > 0, adapter_src_req=rows > ahead)
-            drive(dut, src_rows_ready=H, ref_rows_ready=H)
+                check(dut, prime_ok=src > 0, adapter_src_req=request and src > ahead)
+            drive(dut, core_src_req=1, src_rows_ready=H)
             for _ in range(rng.randrange(4)):
                 await tick(dut)
-                check(dut, adapter_src_req=1, src_row_release=0, ref_row_release=0)
+                check(dut, adapter_src_req=1, src_row_release=0)
             drive(dut, adapter_src_valid=1)
             await tick(dut)
             end = x == W - 1
-            check(dut, src_row_release=end, ref_row_release=end and inter)
+            check(dut, src_row_release=end)
             drive(dut, adapter_src_valid=0, core_src_req=0)
             if end and not ready(rng):
                 await reset(dut)
             else:
                 await tick(dut)
-            check(dut, adapter_src_req=0, src_row_release=0, ref_row_release=0)
+            check(dut, adapter_src_req=0, src_row_release=0)

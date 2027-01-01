@@ -5,7 +5,7 @@ from collections import Counter
 
 import cocotb
 import numpy as np
-from bench import SEARCH_MODULES, block_words, check, clock, drive, pack, registered_reset, run, tick
+from bench import SEARCH_MODULES, block_words, check, clock, drive, pack, registered_reset, run, sample, tick
 from h264_model.interpolation import Reference, chroma_block
 from h264_model.motion_search import search
 from h264_model.rows import PictureRows
@@ -22,16 +22,16 @@ def test_p16_subpel_search() -> None:
     )
 
 
-def window(x: int, y: int) -> Counter[int]:
+def window(x: int, y: int) -> Counter[tuple[int, int, int]]:
     """Count all 16-byte reads, including repeated beats at the picture edges."""
     offsets = Counter()
-    for base, size, margin, radius in [(0, 16, 7, 2), (64, 8, 3, 1), (80, 8, 3, 1)]:
+    for plane, size, margin, radius in [(0, 16, 7, 2), (1, 8, 3, 1), (2, 8, 3, 1)]:
         stride = W * size // 16
         for line in range(y * size - margin, (y + 1) * size + margin):
             row = min(max(line, 0), H * size - 1)
             for beat in range(x * size // 16 - radius, x * size // 16 + radius + 1):
                 col = min(max(beat, 0), stride - 1)
-                offsets[base * W * H + 4 * (row * stride + col)] += 1
+                offsets[plane, row, col] += 1
     return offsets
 
 
@@ -129,15 +129,18 @@ async def job(
                     assert t == 4
             assert t == first + requests
             requests += 1
-            addr = int(dut.ref_rd_addr.value)
-            assert addresses[addr] > 0
-            addresses[addr] -= 1
+            pos = sample(dut, "ref_rd_plane", "ref_rd_row", "ref_rd_col")
+            assert addresses[pos] > 0
+            addresses[pos] -= 1
+            plane, row, col = pos
+            addr = (0, 16, 20)[plane] * W * H + row * (W // 2 if plane else W) + col
+        check(dut, ref_rd_last=request and requests == 234)
         await tick(dut)
         drive(
             dut,
             current_rd_data=word,
             ref_rd_data_valid=request,
-            ref_rd_beat=cache[addr // 4] if request else 0,
+            ref_rd_beat=cache[addr] if request else 0,
         )
     else:
         raise AssertionError("search timeout")

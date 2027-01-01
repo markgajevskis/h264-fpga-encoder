@@ -16,7 +16,6 @@
 module subpel_fetch #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
-    localparam int REF_AW = ($clog2(W_MBS*16*H_MBS*16*3/8) > 1) ? $clog2(W_MBS*16*H_MBS*16*3/8) : 1,
     localparam int MB_X_W = ($clog2(W_MBS) > 1) ? $clog2(W_MBS) : 1,
     localparam int MB_Y_W = ($clog2(H_MBS) > 1) ? $clog2(H_MBS) : 1
 ) (
@@ -29,11 +28,14 @@ module subpel_fetch #(
     input  wire [MB_Y_W-1:0]  target_mb_y,
     // A missing beat requires clear or reset before another start.
     output logic              fault,
-    // Cache addresses count 32-bit words. Each request starts on a four-word boundary.
-    output logic              pred_rd_valid,
-    output logic [REF_AW-1:0] pred_rd_addr,
-    input  wire               pred_rd_data_valid,
-    input  wire [127:0]       pred_rd_beat,
+    // Address the cache by plane, clipped line and 16-byte column.
+    output logic              ref_rd_valid,
+    output logic [1:0]        ref_rd_plane,
+    output logic [MB_Y_W+3:0] ref_rd_row,
+    output logic [MB_X_W-1:0] ref_rd_col,
+    output logic              ref_rd_last,
+    input  wire               ref_rd_data_valid,
+    input  wire [127:0]       ref_rd_beat,
     // Window writes carry the unclipped destination and edge-extended samples.
     output logic              win_wr_en,
     output logic [5:0]        win_wr_addr,
@@ -50,10 +52,6 @@ module subpel_fetch #(
 
     localparam int LUMA_H = 16 * H_MBS;
     localparam int CHROMA_H = 8 * H_MBS;
-    // Planes are contiguous in memory. An even picture width in macroblocks gives whole chroma beats.
-    localparam int CB_BASE = 64 * W_MBS * H_MBS;
-    localparam int CR_BASE = 80 * W_MBS * H_MBS;
-    localparam int CHROMA_STRIDE = 2 * W_MBS;        // Words per chroma row, twice as many for luma.
     localparam int RW = $clog2(LUMA_H);
     localparam int BW = $clog2(W_MBS);
 
@@ -186,27 +184,10 @@ module subpel_fetch #(
     logic [1:0]    c_clamp;
     logic [5:0]    c_waddr;
     logic [2:0]    c_wcol;
+    logic          c_last;
 
-    // ---- Cache address ----
-    // Scale the row by the chroma stride, doubling the result for luma.
-    logic [REF_AW:0] row_words_c;
-    logic [REF_AW:0] base_c;
-    logic [REF_AW-1:0] addr_c;
-
-    always_comb begin
-        // One shift per set bit of the constant stride (bits 5 and 7 at 80 MBs).
-        // Include the high bit when the stride itself is a power of two.
-        row_words_c = '0;
-        for (int unsigned b = 0; b < $clog2(CHROMA_STRIDE + 1); b++) begin
-            if (CHROMA_STRIDE[b])
-                row_words_c = row_words_c + ((REF_AW+1)'(c_row) << b);
-        end
-        if (c_plane == PL_Y) row_words_c = row_words_c << 1;
-        base_c = (c_plane == PL_Y) ? '0 : (c_plane == PL_CB) ? (REF_AW+1)'(CB_BASE)
-                                                             : (REF_AW+1)'(CR_BASE);
-        addr_c = REF_AW'(base_c + row_words_c + ((REF_AW+1)'(c_beat) << 2));
-    end
-
+    // Register the request and its destination together.
+    logic        a_last;
     logic        a_valid;
     logic [1:0]  a_clamp;
     logic [5:0]  a_waddr;
@@ -220,9 +201,10 @@ module subpel_fetch #(
     logic [2:0]  r_wcol;
     logic [7:0]  wcount_q;
 
-    assign pred_rd_valid = a_valid;
+    assign ref_rd_valid = a_valid;
+    assign ref_rd_last = a_valid && a_last;
 
-    wire miss = r_pending && !pred_rd_data_valid;
+    wire miss = r_pending && !ref_rd_data_valid;
     wire go = start && !fault;
 
     always_ff @(posedge clk) begin
@@ -242,7 +224,11 @@ module subpel_fetch #(
             c_waddr <= '0;
             c_wcol <= '0;
             a_valid <= 1'b0;
-            pred_rd_addr <= '0;
+            c_last <= 1'b0;
+            a_last <= 1'b0;
+            ref_rd_plane <= PL_Y;
+            ref_rd_row <= '0;
+            ref_rd_col <= '0;
             a_clamp <= CL_PASS;
             a_waddr <= '0;
             a_wcol <= '0;
@@ -285,24 +271,28 @@ module subpel_fetch #(
                 c_waddr <= waddr_c;
                 c_wcol <= wcol_c;
                 a_valid <= c_valid;
-                pred_rd_addr <= addr_c;
+                c_last <= d_valid && !n_valid;
+                a_last <= c_last;
+                ref_rd_plane <= c_plane;
+                ref_rd_row <= c_row;
+                ref_rd_col <= c_beat;
                 a_clamp <= c_clamp;
                 a_waddr <= c_waddr;
                 a_wcol <= c_wcol;
             end
 
             // A miss also discards any request issued in the clock of the missing response.
-            r_pending <= pred_rd_valid && !miss;
+            r_pending <= ref_rd_valid && !miss;
             r_clamp <= a_clamp;
             r_waddr <= a_waddr;
             r_wcol <= a_wcol;
-            win_wr_en <= r_pending && pred_rd_data_valid;
+            win_wr_en <= r_pending && ref_rd_data_valid;
             win_wr_addr <= r_waddr;
             win_wr_col <= r_wcol;
             unique case (r_clamp)
-                CL_LEFT:  win_wr_data <= {16{pred_rd_beat[7:0]}};
-                CL_RIGHT: win_wr_data <= {16{pred_rd_beat[127:120]}};
-                default:  win_wr_data <= pred_rd_beat;
+                CL_LEFT:  win_wr_data <= {16{ref_rd_beat[7:0]}};
+                CL_RIGHT: win_wr_data <= {16{ref_rd_beat[127:120]}};
+                default:  win_wr_data <= ref_rd_beat;
             endcase
 
             if (win_wr_en && !go) begin

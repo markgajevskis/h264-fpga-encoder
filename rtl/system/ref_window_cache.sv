@@ -1,312 +1,288 @@
 // Copyright 2026 Mark Gajevskis
 // SPDX-License-Identifier: Apache-2.0
 
-// Cache a moving window of the reference picture for motion search.
-// Present a beat-aligned ref_base with commit_pulse. Commit invalidates the window
-// and starts refill from the top. One burst at a time fills circular Y, Cb and Cr
-// memories. The command waits for ready and each returning beat transfers in one clock.
+// Hold the part of the reference picture that the motion search reads: ten macroblock columns.
+// The window loads them in pairs, in raster order. A pair has the lines of one macroblock row and the
+// margin above and below it, 7 lines for luma and 3 for each chroma plane. There is room for five pairs.
+// A pair makes room for the next one as soon as no search needs it.
 //
-// Rows from the release count up to but excluding ref_rows_ready have their full search
-// margins within the picture. Allow for prefetch through macroblock k+2 before granting k.
-// Pulse ref_row_release after all searches of the oldest row finish. This frees space
-// for the next row while retaining seven luma and four chroma lines above the window.
+// commit_pulse names a complete picture by its byte address, a multiple of 16. The window starts again
+// with this picture. A command on the port stays there until it is taken, also over a commit, and replies
+// for the picture before are dropped. The memory returns reads in the order of the commands.
 //
-// Give a word offset from the picture start with its low two bits zero. A resident
-// beat returns one clock later with the first sample in bits 7:0. There is no stall.
-// A request during commit, outside the window or off alignment sets fault and gives no valid.
+// While ref_ready is high, the search can read the beats around the next macroblock in raster order. Give
+// the plane, the line in the plane and the beat in the line, both clipped to the picture. Data follows one
+// clock later. The search range is five luma beats wide, with the beat of the macroblock in the middle, and
+// three beats for each chroma plane, on the lines of the macroblock and of the margins above and below.
+// The data of any other read is not specified, and there is no fault. Mark the last read of a macroblock
+// with ref_rd_last. In the clock of commit_pulse no read is allowed, even if ref_ready is still high.
 `default_nettype none
+(* use_dsp = "no" *)
 module ref_window_cache #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
-    localparam int SEARCH_PX = 7,
-    localparam int W = W_MBS*16,
-    localparam int H = H_MBS*16,
-    localparam int REF_AW = ($clog2(W*H*3/8)>1)?$clog2(W*H*3/8):1,
-    localparam int MB_Y_W = ($clog2(H_MBS)>1)?$clog2(H_MBS):1
-)(
-    input wire clk, rst,
-    // Committed picture base in bytes and release of the oldest search window row.
-    input wire commit_pulse,
-    input wire [27:0] ref_base,
-    input wire ref_row_release,
-    // One aligned 16-byte request per clock, addressed in four-byte words.
-    input wire pred_rd_valid,
-    input wire [REF_AW-1:0] pred_rd_addr,
-    output logic pred_rd_data_valid,
-    output logic [127:0] pred_rd_beat,
-    // Cumulative number of searchable macroblock rows and sticky access error.
-    output logic [MB_Y_W:0] ref_rows_ready,
-    output logic fault,
-    // Read-only burst port. The write channels stay idle.
-    output wire m_cmd_valid,
-    input wire m_cmd_ready,
-    output wire m_cmd_we,
-    output wire [27:0] m_cmd_addr,
-    output wire [7:0] m_cmd_len,
-    output wire m_wdata_valid,
-    output wire [127:0] m_wdata,
-    output wire [15:0] m_wstrb,
-    output wire m_wlast,
-    input wire m_rdata_valid,
-    output wire m_rdata_ready,
-    input wire [127:0] m_rdata,
-    input wire m_rlast
+    parameter int READS = 8,           // commands in flight
+    localparam int X_W = $clog2(W_MBS),
+    localparam int Y_W = $clog2(H_MBS)
+) (
+    input  wire              clk, rst,
+    input  wire              commit_pulse,
+    input  wire [27:0]       ref_base,
+    output logic             ref_ready,
+    input  wire              ref_rd_valid,
+    input  wire [1:0]        ref_rd_plane,
+    input  wire [Y_W+3:0]    ref_rd_row,
+    input  wire [X_W-1:0]    ref_rd_col,
+    input  wire              ref_rd_last,
+    output logic             ref_rd_data_valid,
+    output logic [127:0]     ref_rd_beat,
+    output logic             fault,
+
+    output wire              m_cmd_valid,
+    input  wire              m_cmd_ready,
+    output wire              m_cmd_we,
+    output wire [27:0]       m_cmd_addr,
+    output wire [7:0]        m_cmd_len,
+    output wire              m_wdata_valid,
+    output wire [127:0]      m_wdata,
+    output wire [15:0]       m_wstrb,
+    output wire              m_wlast,
+    input  wire              m_rdata_valid,
+    output wire              m_rdata_ready,
+    input  wire [127:0]      m_rdata,
+    input  wire              m_rlast
 );
-    // ---- Window geometry ----
-    // Round the vertical margin up when converting to chroma lines.
-    localparam int CS     = (SEARCH_PX+1)/2;
-    localparam int WC     = W/2;
-    localparam int HC     = H/2;
-    localparam int CB_OFF = W*H;
-    localparam int CR_OFF = W*H + WC*HC;
-    // Size each ring for two macroblock rows, both search margins and two extra beats.
-    localparam int Y_SPAN = (32+2*SEARCH_PX)*W + 32;
-    localparam int C_SPAN = (16+2*CS)*WC + 32;
-    localparam int RY_BITS = ($clog2(Y_SPAN) > 5) ? $clog2(Y_SPAN) : 5;
-    localparam int RC_BITS = ($clog2(C_SPAN) > 5) ? $clog2(C_SPAN) : 5;
-    localparam int RY_BEATS = 1 << (RY_BITS-4);
-    localparam int RC_BEATS = 1 << (RC_BITS-4);
-    // Plane offsets (signed headroom) must also cover the ring index slice.
-    localparam int OFF_W   = (($clog2(W*H+1) + 1) > (RY_BITS + 1)) ?
-                             ($clog2(W*H+1) + 1) : (RY_BITS + 1);
-    localparam int ROW_W   = $clog2(H+1) + 1;
+    localparam int PAIRS = 5;
+    localparam int Q_W = (READS > 1) ? $clog2(READS) : 1;
+    localparam int POS_W = $clog2(W_MBS * H_MBS * 16);
+    localparam logic [X_W-2:0] LAST_K = (X_W-1)'(W_MBS/2 - 1);
+    localparam logic [3:0] LAST_BANK = 4'(3 * (PAIRS - 1));
 
-    function automatic int width_of(input int p);  return (p==0) ? W : WC; endfunction
-    function automatic int height_of(input int p); return (p==0) ? H : HC; endfunction
-    function automatic int lines_per_mb_row(input int p);    return (p==0) ? 16 : 8; endfunction
-    function automatic int margin_of(input int p); return (p==0) ? SEARCH_PX : CS; endfunction
-    function automatic int poff_of(input int p);
-        return (p==0) ? 0 : (p==1) ? CB_OFF : CR_OFF;
+    // ---- Circular store ----
+    // Each place starts at a multiple of three 32-beat banks. Lines retain their
+    // low bits. The two luma banks cover 32 lines and the chroma bank covers 16.
+    function automatic logic [3:0] successor(input logic [3:0] bank);
+        return (bank == LAST_BANK) ? 4'd0 : bank + 4'd3;
     endfunction
-    function automatic int imin(input int a, b); return (a<b) ? a : b; endfunction
 
-    // ---- Plane memories ----
-    // Each power-of-two ring uses the low bits of the plane's beat index for both ports.
-    logic [127:0] ring_y  [RY_BEATS];
-    logic [127:0] ring_cb [RC_BEATS];
-    logic [127:0] ring_cr [RC_BEATS];
+    function automatic logic [8:0] location(input logic [3:0] bank, input logic [1:0] plane,
+                                            input logic [4:0] line, input logic side);
+        logic [6:0] offset;
+        offset = plane == 0 ? {1'b0, line, side} : {2'b10, plane[0], line[3:0]};
+        return {bank + 4'(offset[6:5]), offset[4:0]};
+    endfunction
 
-    // Count complete sample lines separately from released macroblock rows.
-    logic                active, discard;
-    logic [27:0]         base_q;
-    logic [MB_Y_W:0]     released;
-    logic [ROW_W-1:0]    loaded_rows [3];   // complete rows fetched since commit
-    logic [OFF_W-1:0]    hi_off [3];        // = loaded_rows * width
-    logic [OFF_W-1:0]    rel_off [3];       // byte offset of the oldest unreleased macroblock row
+    // The macroblock that is searched next and its pair, both counted from the start of the row.
+    logic [X_W-1:0] x;
+    wire [X_W-2:0] k = x[X_W-1:1];
+    wire read = ref_rd_valid && ref_ready && !commit_pulse;
+    wire advance = read && ref_rd_last && x[0];
+    wire [X_W-2:0] next_k = !advance ? k : (k == LAST_K) ? '0 : k + 1'b1;
+    logic [3:0] left_bank, center_bank, right_bank;
 
-    typedef enum logic [2:0] {IDLE, PLAN_SEL, PLAN_ROW, PLAN_CMD, CMD, DATA} state_t;
-    state_t              state;
-    logic                sel_ok_q;
-    logic [1:0]          fill_plane;
-    logic                mid_row;
-    localparam int LEFT_W = $clog2(W_MBS+1);
-    logic [OFF_W-1:0]    cursor;             // plane-local byte position
-    logic [LEFT_W-1:0]   row_beats_left;     // including the current burst
-    logic [4:0]          burst_beats, beat;
-    logic [27:0]         cmd_addr_q;
+    // The clipped pair differs from k by at most one, even at a picture edge.
+    wire [1:0] column = (ref_rd_plane == 0) ? 2'(ref_rd_col >> 1) : ref_rd_col[1:0];
+    wire [1:0] delta = column - 2'(k);
+    wire [3:0] rd_bank = !delta[0] ? center_bank : delta[1] ? left_bank : right_bank;
+    wire [8:0] rd_addr = location(rd_bank, ref_rd_plane, ref_rd_row[4:0], ref_rd_col[0]);
 
-    // ---- Refill priority ----
-    // Fill through the lower margin of the second unreleased row, taking Y before Cb before Cr.
-    logic [1:0] choose_plane;
-    logic       choose_ok;
-    always_comb begin
-        choose_ok = 1'b0;
-        choose_plane = 2'd0;
-        for (int p = 2; p >= 0; p--) begin
-            int bound;
-            bound = imin((int'(released)+2)*lines_per_mb_row(p) + margin_of(p), height_of(p));
-            if (int'(loaded_rows[p]) < bound) begin
-                choose_ok = 1'b1;
-                choose_plane = 2'(p);
-            end
-        end
+    // ---- Return queue ----
+    // Reserve the entry when offering a command. This includes a stalled command
+    // in the prefix to discard, even if several commits precede its acceptance.
+    typedef struct packed {
+        logic [8:0] addr;
+        logic two;
+        logic end_pair;
+    } tag_t;
+    tag_t tags [READS];
+    logic [Q_W-1:0] head, tail;
+    logic [Q_W:0] pending, discard;
+    logic second;
+    wire tag_t front = tags[head];
+    wire last = !front.two || second;
+    wire pop = m_rdata_valid && pending != 0 && last;
+    wire write = m_rdata_valid && pending != 0 && discard == 0 && !commit_pulse && !rst;
+    // The last command of a pair is a line of Cr and has one beat.
+    wire finish = write && front.end_pair;
+    wire [8:0] wr_addr = {front.addr[8:1], front.addr[0] || second};
+
+    (* ram_style = "block" *) logic [127:0] window [512];
+    always_ff @(posedge clk) begin
+        if (write) window[wr_addr] <= m_rdata;
+        if (read) ref_rd_beat <= window[rd_addr];
     end
 
-    wire [OFF_W-1:0] cursor_next = cursor + (OFF_W'(16));
-    wire [OFF_W-5:0] wr_beat = cursor[OFF_W-1:4];
+    // ---- Refill addresses ----
+    // Work in beats. At each plane start add its fixed offset and top margin
+    // to the base. Then add the row and pair position. Walk by the plane stride.
+    typedef enum logic [2:0] {IDLE, PAIR, PLANE, FIRST, LINE} state_t;
+    state_t state;
+    logic [23:0] base, address, cmd_addr;
+    logic [POS_W-1:0] position;
+    logic [Y_W-1:0] row;
+    logic [X_W-2:0] pair_x;
+    logic [3:0] bank;
+    logic [1:0] plane;
+    logic [4:0] line;
+    logic side, valid, two;
+    logic [2:0] started, loaded;
 
-    // Stop at the first of 16 beats, the end of the line or a 4 KiB boundary.
-    logic [27:0]       burst_ddr_c;
-    logic [4:0]        burst_len_c;
-    always_comb begin
-        int to4k;
-        burst_ddr_c      = base_q + 28'(poff_of(int'(fill_plane)))
-                           + 28'({wr_beat, 4'b0000});
-        to4k             = (4096 - int'(burst_ddr_c[11:0])) / 16;
-        burst_len_c      = 5'(imin(16, imin(int'(row_beats_left), to4k)));
-    end
+    wire chroma = plane != 0;
+    wire bottom = row == Y_W'(H_MBS - 1);
+    wire [4:0] first_line = row == 0 ? 5'd0 : chroma ? {1'b0, !row[0], 3'd5} : {!row[0], 4'd9};
+    wire end_line = chroma ? line[3:0] == (bottom ? {row[0], 3'd7} : {!row[0], 3'd2})
+                           : line == (bottom ? {row[0], 4'd15} : {!row[0], 4'd6});
+    wire split = !chroma && !side && address[7:0] == 8'hff;
+    wire end_pair = plane == 2 && end_line;
+    wire space = started < (k == 0 ? 3'(PAIRS) : 3'(PAIRS - 1));
+    wire begin_pair = state == PAIR && space;
+    wire offer = state == LINE && !valid && pending < (Q_W+1)'(READS) && !commit_pulse;
+    wire [8:0] target = location(bank, plane, line, side);
 
-    assign m_cmd_valid   = !rst && state == CMD;
-    assign m_cmd_we      = 1'b0;
-    assign m_cmd_addr    = cmd_addr_q;
-    assign m_cmd_len     = 8'(burst_beats - 5'd1);
-    assign m_wdata_valid = 1'b0;
-    assign m_wdata       = '0;
-    assign m_wstrb       = '0;
-    assign m_wlast       = 1'b0;
-    assign m_rdata_ready = !rst && state == DATA;
+    localparam int CB = W_MBS * H_MBS * 16;
+    localparam int CR = W_MBS * H_MBS * 20;
+    wire [23:0] bias = !chroma ? 24'(row == 0 ? 0 : -7 * W_MBS) :
+                        24'((plane == 1 ? CB : CR) - (row == 0 ? 0 : 3 * W_MBS/2));
+    wire [POS_W-1:0] origin = POS_W'(row) * POS_W'(W_MBS);
+    wire [23:0] stride = split ? 24'd1 : chroma ? 24'(W_MBS/2) : 24'(W_MBS) - 24'(side);
+    wire [23:0] step = state == FIRST ? 24'(position) : stride;
 
-    wire             wr_en   = (state == DATA) && m_rdata_valid && !discard && !commit_pulse;
-
-    always_ff @(posedge clk) begin : ring_write
-        if (wr_en) begin
-            unique case (fill_plane)
-                2'd0:    ring_y [wr_beat[RY_BITS-5:0]] <= m_rdata;
-                2'd1:    ring_cb[wr_beat[RC_BITS-5:0]] <= m_rdata;
-                default: ring_cr[wr_beat[RC_BITS-5:0]] <= m_rdata;
-            endcase
-        end
-    end
-
-    // ---- Search read port ----
-    // Keep the upper search margin above the oldest unreleased row. The high limit
-    // excludes any line whose last burst has yet to arrive.
-    localparam int RD_BYTES = 16;
-    logic [OFF_W+1:0] rd_byte;
-    logic [1:0]       rd_plane;
-    logic [OFF_W-1:0] rd_off;
-    logic             rd_ok;
-    always_comb begin
-        int lo;
-        rd_byte = (OFF_W+2)'(pred_rd_addr) << 2;
-        if (int'(rd_byte) < CB_OFF)      rd_plane = 2'd0;
-        else if (int'(rd_byte) < CR_OFF) rd_plane = 2'd1;
-        else                             rd_plane = 2'd2;
-        rd_off = OFF_W'(int'(rd_byte) - poff_of(int'(rd_plane)));
-        lo     = int'(rel_off[rd_plane]) - margin_of(int'(rd_plane))*width_of(int'(rd_plane));
-        rd_ok  = active && !commit_pulse && int'(rd_byte) < CR_OFF + WC*HC
-                 && int'(rd_off) >= lo && int'(rd_off) + RD_BYTES <= int'(hi_off[rd_plane])
-                 && (pred_rd_addr[1:0] == 2'b00);
-    end
-
-    logic [127:0] q_y, q_cb, q_cr;
-    logic [1:0]   q_plane;
-    always_ff @(posedge clk) begin : ring_read
-        q_y     <= ring_y [rd_off[RY_BITS-1:4]];
-        q_cb    <= ring_cb[rd_off[RC_BITS-1:4]];
-        q_cr    <= ring_cr[rd_off[RC_BITS-1:4]];
-        q_plane <= rd_plane;
-    end
-
-    logic [127:0] q_beat;
-    always_comb begin
-        q_beat = (q_plane == 2'd0) ? q_y : (q_plane == 2'd1) ? q_cb : q_cr;
-        pred_rd_beat = q_beat;
-    end
-
-    if ((W_MBS % 2) != 0) begin : g_odd_width
-        $fatal(1, "ref_window_cache: W_MBS=%0d must be even for aligned chroma lines", W_MBS);
-    end
-    if ((CB_OFF % 16) != 0 || (CR_OFF % 16) != 0) begin : g_plane_start
-        $fatal(1, "ref_window_cache: a chroma plane does not start on a beat");
-    end
-    if (16*RY_BEATS < Y_SPAN || 16*RC_BEATS < C_SPAN) begin : g_span
-        $fatal(1, "ref_window_cache: the resident span exceeds a ring");
-    end
-
-    // ---- Read and release checks ----
-    always_ff @(posedge clk) begin : control
-        if (rst) begin
-            state <= IDLE; active <= 1'b0; discard <= 1'b0;
-            sel_ok_q <= 1'b0;
-            base_q <= '0; cmd_addr_q <= '0;
-            released <= '0; ref_rows_ready <= '0; fault <= 1'b0;
-            fill_plane <= '0; mid_row <= 1'b0;
-            cursor <= '0; row_beats_left <= '0;
-            burst_beats <= 5'd1; beat <= '0;
-            pred_rd_data_valid <= 1'b0;
-            for (int p = 0; p < 3; p++) begin
-                loaded_rows[p] <= '0; hi_off[p] <= '0; rel_off[p] <= '0;
-            end
+    always_ff @(posedge clk) begin
+        if (rst || commit_pulse) begin
+            state <= rst ? IDLE : PAIR;
+            base <= ref_base[27:4];
+            pair_x <= '0;
+            row <= '0;
+            bank <= '0;
         end else begin
-            pred_rd_data_valid <= pred_rd_valid && rd_ok;
-            if (pred_rd_valid) begin
-                assert (rd_ok) else $fatal(1, "ref_window_cache: unaligned or unavailable reference beat");
-                if (!rd_ok) fault <= 1'b1;
-            end
-
-            if (ref_row_release) begin
-                assert (!commit_pulse && active && released < ref_rows_ready
-                        && int'(released) < H_MBS)
-                    else $fatal(1, "ref_window_cache: invalid row release");
-                if (commit_pulse || !active || released >= ref_rows_ready
-                    || int'(released) >= H_MBS)
-                    fault <= 1'b1;
-                else begin
-                    released <= released + 1'b1;
-                    for (int p = 0; p < 3; p++)
-                        rel_off[p] <= rel_off[p] + OFF_W'(lines_per_mb_row(p)*width_of(p));
-                end
-            end
-
-            // Publish at most one macroblock row per clock, once all three margins are present.
-            if (active && int'(ref_rows_ready) < H_MBS
-                && int'(loaded_rows[0]) >= imin((int'(ref_rows_ready)+1)*16 + SEARCH_PX, H)
-                && int'(loaded_rows[1]) >= imin((int'(ref_rows_ready)+1)*8 + CS, HC)
-                && int'(loaded_rows[2]) >= imin((int'(ref_rows_ready)+1)*8 + CS, HC))
-                ref_rows_ready <= ref_rows_ready + 1'b1;
-
-            // ---- Refill sequence ----
-            // Choose the plane, find the row position and size the burst on successive clocks.
-            // Keep the plane and cursor between bursts of the same line.
             unique case (state)
-                IDLE: if (active && !commit_pulse) state <= PLAN_SEL;
-                PLAN_SEL: begin
-                    sel_ok_q <= mid_row || choose_ok;
-                    if (!mid_row) fill_plane <= choose_plane;
-                    state <= commit_pulse ? IDLE : PLAN_ROW;
+                PAIR: if (space) begin
+                    plane <= '0;
+                    state <= PLANE;
                 end
-                PLAN_ROW: begin
-                    if (!mid_row) begin
-                        cursor <= hi_off[fill_plane];
-                        row_beats_left <= fill_plane == 0 ? LEFT_W'(W_MBS) : LEFT_W'((W_MBS+1)/2);
-                    end
-                    state <= (commit_pulse || !sel_ok_q) ? IDLE : PLAN_CMD;
+                PLANE: begin
+                    address <= base + bias;
+                    position <= (chroma ? origin << 2 : origin << 4)
+                                + (chroma ? POS_W'(pair_x) : POS_W'(pair_x) << 1);
+                    line <= first_line;
+                    side <= 1'b0;
+                    state <= FIRST;
                 end
-                PLAN_CMD: if (commit_pulse) state <= IDLE;
-                else begin
-                    burst_beats     <= burst_len_c;
-                    cmd_addr_q      <= burst_ddr_c;
-                    mid_row         <= 1'b1;
-                    beat            <= '0;
-                    discard         <= 1'b0;
-                    state           <= CMD;
-                end
-                CMD: if (m_cmd_ready) state <= DATA;
-                DATA: if (m_rdata_valid) begin
-                    // Advance even when discarding. Only complete lines extend the readable range.
-                    cursor <= cursor_next;
-                    row_beats_left <= row_beats_left - 1'b1;
-                    assert (m_rlast == (beat + 5'd1 == burst_beats))
-                        else $fatal(1, "ref_window_cache: read last flag disagrees with burst length");
-                    if (beat + 5'd1 == burst_beats) begin
-                        state <= IDLE;
-                        if (!discard && !commit_pulse && row_beats_left == 1) begin
-                            mid_row <= 1'b0;
-                            loaded_rows[fill_plane] <= loaded_rows[fill_plane] + 1'b1;
-                            hi_off[fill_plane] <= cursor_next;
-                        end
+                FIRST, LINE: if (state == FIRST || offer) begin
+                    address <= address + step;
+                    if (state == FIRST) begin
+                        state <= LINE;
+                    end else if (split) begin
+                        side <= 1'b1;
+                    end else if (!end_line) begin
+                        side <= 1'b0;
+                        line <= line + 1'b1;
+                    end else if (!end_pair) begin
+                        plane <= plane + 1'b1;
+                        state <= PLANE;
                     end else begin
-                        beat <= beat + 5'd1;
+                        bank <= successor(bank);
+                        pair_x <= pair_x == LAST_K ? '0 : pair_x + 1'b1;
+                        if (pair_x == LAST_K) row <= row + 1'b1;
+                        state <= (bottom && pair_x == LAST_K) ? IDLE : PAIR;
                     end
                 end
                 default: state <= IDLE;
             endcase
-
-            // Commit takes priority over row completion. Finish any visible command and
-            // drain its data without writing it into the next picture's window.
-            if (commit_pulse) begin
-                base_q <= ref_base;
-                active <= 1'b1;
-                released <= '0;
-                ref_rows_ready <= '0;
-                mid_row <= 1'b0;
-                for (int p = 0; p < 3; p++) begin
-                    loaded_rows[p] <= '0; hi_off[p] <= '0; rel_off[p] <= '0;
-                end
-                if (state == CMD || state == DATA) discard <= 1'b1;
-            end
         end
     end
+
+    // ---- Burst port ----
+    assign m_cmd_valid = valid;
+    assign m_cmd_we = 1'b0;
+    assign m_cmd_addr = {cmd_addr, 4'b0};
+    assign m_cmd_len = {7'b0, two};
+    assign m_wdata_valid = 1'b0;
+    assign m_wdata = '0;
+    assign m_wstrb = '0;
+    assign m_wlast = 1'b0;
+    assign m_rdata_ready = 1'b1;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            valid <= 1'b0;
+            head <= '0;
+            tail <= '0;
+            pending <= '0;
+            discard <= '0;
+            second <= 1'b0;
+        end else begin
+            if (offer) begin
+                valid <= 1'b1;
+                cmd_addr <= address;
+                two <= !chroma && !side && !split;
+                tags[tail] <= {target, !chroma && !side && !split, end_pair};
+                tail <= tail == Q_W'(READS-1) ? '0 : tail + 1'b1;
+            end else if (m_cmd_ready) begin
+                valid <= 1'b0;
+            end
+            if (m_rdata_valid) second <= !last;
+            if (pop) head <= head == Q_W'(READS-1) ? '0 : head + 1'b1;
+            case ({offer, pop})
+                2'b10: pending <= pending + 1'b1;
+                2'b01: pending <= pending - 1'b1;
+                default: ;
+            endcase
+            if (commit_pulse) discard <= pending - (Q_W+1)'(pop);
+            else if (pop && discard != 0) discard <= discard - 1'b1;
+        end
+    end
+
+    // ---- Search progress ----
+    // Count the pairs from k on in raster order, also those of the next rows. The left
+    // neighbour of k is not counted. At the start of a row there is none, so one more pair
+    // fits. At the end there is no right neighbour, so one complete pair is enough.
+    wire [2:0] next_loaded = loaded + 3'(finish) - 3'(advance);
+    always_ff @(posedge clk) begin
+        if (rst || commit_pulse) begin
+            x <= '0;
+            left_bank <= LAST_BANK;
+            center_bank <= 4'd0;
+            right_bank <= 4'd3;
+            started <= '0;
+            loaded <= '0;
+            ref_ready <= 1'b0;
+        end else begin
+            if (read && ref_rd_last) x <= {next_k, !x[0]};
+            if (advance) begin
+                left_bank <= center_bank;
+                center_bank <= right_bank;
+                right_bank <= successor(right_bank);
+            end
+            started <= started + 3'(begin_pair) - 3'(advance);
+            loaded <= next_loaded;
+            ref_ready <= next_loaded >= (next_k == LAST_K ? 3'd1 : 3'd2);
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            ref_rd_data_valid <= 1'b0;
+            fault <= 1'b0;
+        end else begin
+            ref_rd_data_valid <= read;
+            if ((ref_rd_valid && !read) || (ref_rd_last && !ref_rd_valid) ||
+                (m_rdata_valid && (pending == 0 || m_rlast != last)))
+                fault <= 1'b1;
+        end
+    end
+
+`ifndef SYNTHESIS
+    initial begin
+        if (W_MBS < 4 || W_MBS % 2 != 0 || H_MBS < 3)
+            $fatal(1, "ref_window_cache: need even width >= 4 and height >= 3");
+        if (READS < 1) $fatal(1, "ref_window_cache: need at least one read");
+    end
+    // A place is complete before a search reads it. So the two ports of the memory never use the same address
+    // in one clock, and it does not matter how the block RAM treats that. A place has 96 beats.
+    always @(posedge clk)
+        if (read && write && rd_addr / 96 == wr_addr / 96)
+            $fatal(1, "ref_window_cache: address %0d is read while its place is loaded", rd_addr);
+`endif
 endmodule
 `default_nettype wire

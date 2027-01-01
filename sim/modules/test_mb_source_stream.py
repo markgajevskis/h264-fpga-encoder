@@ -6,14 +6,16 @@ from random import Random
 
 import cocotb
 import numpy as np
+import pytest
 from bench import Source, check, drive, ready, reset, run, start, tick
 from cocotb.triggers import Timer
 
 W, H = 4, 3
 
 
-def test_mb_source_stream() -> None:
-    run(__file__, W_MBS=W, H_MBS=H)
+@pytest.mark.parametrize("crop", range(0, 16, 2))
+def test_mb_source_stream(crop: int) -> None:
+    run(__file__, W_MBS=W, H_MBS=H, CROP_BOTTOM=crop)
 
 
 @cocotb.test()
@@ -21,7 +23,7 @@ async def leases(dut: object) -> None:
     rng = Random(87)
     pixels = np.random.default_rng(42)
     planes = tuple(pixels.integers(256, size=(s * H, s * W)) for s in (16, 8, 8))
-    source = Source(planes)
+    source = Source(planes, int(dut.CROP_BOTTOM.value))
     await start(dut)
     drive(dut, src_req=1, src_mb_idx=1, src_mb_x=1)
     await tick(dut)

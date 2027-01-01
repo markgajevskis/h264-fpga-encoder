@@ -1,7 +1,7 @@
 # Copyright 2026 Mark Gajevskis
 # SPDX-License-Identifier: Apache-2.0
 
-"""Chroma scaling, level limits and PPS lifetime."""
+"""Chroma scaling, level limits, PPS lifetime and decoded picture sizes."""
 
 import shutil
 import subprocess
@@ -24,7 +24,8 @@ from h264_model import (
 from h264_model.cli import main
 from h264_model.intra_decision import Planes
 from h264_model.macroblock import _component
-from h264_model.parameter_sets import pps
+from h264_model.parameter_sets import pps, sps
+from h264_model.picture import encode_picture
 from h264_model.quantisation import chroma_qp, limit_chroma_qp_offset
 from h264_model.video import RawVideo
 
@@ -83,7 +84,11 @@ def _bytes(frames: list[Planes]) -> bytes:
     return b"".join(plane.tobytes() for frame in frames for plane in frame)
 
 
-def _decode(result: SequenceResult) -> None:
+def _visible(frames: list[Planes], height: int) -> list[Planes]:
+    return [(y[:height], cb[: height // 2], cr[: height // 2]) for y, cb, cr in frames]
+
+
+def _decode(result: SequenceResult, height: int | None = None) -> None:
     if shutil.which("ffmpeg") is None:
         pytest.skip("needs ffmpeg")
     command = [
@@ -109,12 +114,13 @@ def _decode(result: SequenceResult) -> None:
     ]
     decoded = subprocess.run(command, input=result.stream, capture_output=True, check=True)
     assert not decoded.stderr
-    assert decoded.stdout == _bytes(result.reconstruction)
+    frames = result.reconstruction
+    assert decoded.stdout == _bytes(frames if height is None else _visible(frames, height))
 
 
-@pytest.mark.parametrize("name", ["cqp", "rc", "refresh"])
+@pytest.mark.parametrize("name", ["cqp_128x80", "rc_128x80", "refresh_128x80", "crop_128x72"])
 def test_zero_offset_vectors(name: str) -> None:
-    base = Path(__file__).resolve().parents[2] / "sim" / "vectors" / f"{name}_128x80"
+    base = Path(__file__).resolve().parents[2] / "sim" / "vectors" / name
     header, *rows = base.with_suffix(".txt").read_text().splitlines()
     width, height, count, qp = map(int, header.split())
     requests = []
@@ -139,13 +145,60 @@ def test_zero_offset_vectors(name: str) -> None:
     result = encode_pictures(RawVideo(base.with_suffix(".yuv"), width, height, count), requests)
     assert result.stream == base.with_suffix(".264").read_bytes()
     assert _bytes(result.reconstruction) == base.with_suffix(".rec.yuv").read_bytes()
-    _decode(result)
+    _decode(result, height)
 
 
 def _frames(count: int) -> list[Planes]:
     rng = np.random.default_rng(42)
     y = rng.integers(0, 256, (48, 64), np.uint8)
     return [(y, *(rng.integers(0, 256, (24, 32), np.uint8) for _ in range(2))) for _ in range(count)]
+
+
+@pytest.mark.parametrize("crop", range(2, 16, 2))
+def test_repeated_lines(crop: int) -> None:
+    frames = _visible(_frames(2), 48 - crop)
+    padded = [
+        tuple(p[np.minimum(np.arange(h), len(p) - 1)] for p, h in zip(frame, (48, 24, 24), strict=True))
+        for frame in frames
+    ]
+    full = encode_sequence(padded)
+    result = encode_sequence(frames)
+    assert full.stream.startswith(sps(4, 3))
+    assert result.stream == sps(4, 3, crop) + full.stream[len(sps(4, 3)) :]
+    for actual, expected in zip(result.reconstruction, full.reconstruction, strict=True):
+        assert [p.shape for p in actual] == [(48, 64), (24, 32), (24, 32)]
+        for plane, reference in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(plane, reference)
+
+
+@pytest.mark.parametrize("height", [34, 40, 46])
+def test_decode_visible_lines(height: int) -> None:
+    _decode(encode_sequence(_visible(_frames(2), height)), height)
+
+
+def test_reference_without_the_last_lines() -> None:
+    source = _frames(1)[0]
+    _, reference = encode_picture(source, None, 0, 0, 30, 30, None, crop_bottom=8)
+    with pytest.raises(ValueError, match="reference must have the size of the source"):
+        encode_picture(source, _visible([reference], 40)[0], 1, 0, 30, 30, None)
+
+
+@pytest.mark.parametrize("crop_bottom", [-2, 3, 16])
+def test_crop_limits_of_p_pictures(crop_bottom: int) -> None:
+    source = _frames(1)[0]
+    _, reference = encode_picture(source, None, 0, 0, 30, 30, None)
+    with pytest.raises(ValueError, match="crop_bottom must be even and 0 to 14"):
+        encode_picture(source, reference, 1, 0, 30, 30, None, crop_bottom=crop_bottom)
+
+
+def test_cli_visible_lines(tmp_path: Path) -> None:
+    frames = _visible(_frames(2), 40)
+    src, dst, recon = tmp_path / "input.yuv", tmp_path / "output.264", tmp_path / "recon.yuv"
+    src.write_bytes(_bytes(frames))
+    assert main(["--size", "64x40", "--recon", str(recon), str(src), str(dst)]) == 0
+    result = encode_sequence(frames)
+    assert dst.read_bytes() == result.stream
+    assert recon.read_bytes() == _bytes(_visible(result.reconstruction, 40))
 
 
 @pytest.mark.parametrize("rc", [False, True])

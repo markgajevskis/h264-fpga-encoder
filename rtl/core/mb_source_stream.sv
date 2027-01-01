@@ -7,6 +7,8 @@
 // clear the slots and restart at macroblock zero. A fill issues two luma samples and one
 // chroma sample per clock for 128 clocks. Return each read one clock later without stalls.
 // The last return completes the fill. The following edge can present it to the engine.
+// The last CROP_BOTTOM lines of the last macroblock row have no source. Read the line above
+// them again for each one, and half as many times in each chroma plane.
 //
 // Hold src_req and the raster position until src_valid. A grant requires matching coordinates
 // and index, a complete presented slot and grant_enable. Macroblock k occupies slot k modulo 4.
@@ -19,6 +21,7 @@
 module mb_source_stream #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
+    parameter int CROP_BOTTOM = 0,
     localparam int N_MBS    = W_MBS * H_MBS,
     localparam int MB_X_W   = ($clog2(W_MBS) > 1) ? $clog2(W_MBS) : 1,
     localparam int MB_Y_W   = ($clog2(H_MBS) > 1) ? $clog2(H_MBS) : 1,
@@ -171,6 +174,13 @@ module mb_source_stream #(
                      (issued_upto_q <= cur_idx_q + 1'b1) &&
                      !fill_full_q && !leased_q[2'(issued_upto_q)];
 
+    // Repeat the last line that has a source. The row flag settles during the first line of a fill.
+    logic short_row_q;
+    always_ff @(posedge clk)
+        short_row_q <= CROP_BOTTOM != 0 && target_idx_q >= CTR_W'(N_MBS - W_MBS);
+    wire y_repeat = short_row_q && 5'(y_issue_q[6:3]) + 5'(CROP_BOTTOM) >= 5'd15;
+    wire c_repeat = short_row_q && 4'(c_issue_q[5:3]) + 4'(CROP_BOTTOM / 2) >= 4'd7;
+
     always_comb begin
         ry_valid = (fstate_q == F_RUN) && (y_issue_q < 8'd128);
         rc_valid = (fstate_q == F_RUN) && (c_issue_q < 8'd128);
@@ -285,7 +295,7 @@ module mb_source_stream #(
                             y_issue_q <= y_issue_q + 8'd1;
                             if (y_col_q == 3'd7) begin
                                 y_col_q <= '0;
-                                y_addr_q <= y_addr_q + YA'(Y_ROW_STEP);
+                                y_addr_q <= y_repeat ? y_addr_q - YA'(14) : y_addr_q + YA'(Y_ROW_STEP);
                             end else begin
                                 y_col_q <= y_col_q + 1'b1;
                                 y_addr_q <= y_addr_q + YA'(2);
@@ -301,7 +311,7 @@ module mb_source_stream #(
                                 c_addr_q <= target_c_base_q;
                             end else if (c_col_q == 3'd7) begin
                                 c_col_q <= '0;
-                                c_addr_q <= c_addr_q + CA'(C_ROW_STEP);
+                                c_addr_q <= c_repeat ? c_addr_q - CA'(7) : c_addr_q + CA'(C_ROW_STEP);
                             end else begin
                                 c_col_q <= c_col_q + 1'b1;
                                 c_addr_q <= c_addr_q + CA'(1);

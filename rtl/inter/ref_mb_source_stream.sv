@@ -25,6 +25,7 @@
 module ref_mb_source_stream #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
+    parameter int CROP_BOTTOM = 0,
     localparam int N_MBS = W_MBS * H_MBS,
     localparam int MB_X_W = ($clog2(W_MBS) > 1) ? $clog2(W_MBS) : 1,
     localparam int MB_Y_W = ($clog2(H_MBS) > 1) ? $clog2(H_MBS) : 1,
@@ -34,11 +35,6 @@ module ref_mb_source_stream #(
     localparam int LUMA_H = H_MBS * 16,
     localparam int CHROMA_W = LUMA_W / 2,
     localparam int CHROMA_H = LUMA_H / 2,
-    localparam int Y_BYTES = LUMA_W * LUMA_H,
-    localparam int C_BYTES = CHROMA_W * CHROMA_H,
-    localparam int FRAME_WORDS = (Y_BYTES + 2 * C_BYTES) / 4,
-    localparam int REF_AW = ($clog2(FRAME_WORDS) > 1) ?
-                            $clog2(FRAME_WORDS) : 1,
     localparam int YA = $clog2(LUMA_W * LUMA_H),
     localparam int CA = $clog2(CHROMA_W * CHROMA_H)
 ) (
@@ -66,6 +62,7 @@ module ref_mb_source_stream #(
     input  wire                   lambda_qp_valid,
     // A P picture requires a valid reference at frame_start and at search launch.
     input  wire                   reference_valid,
+    input  wire                   ref_ready,
 
     // Request the next raster position and take its slot number on src_valid.
     // Ignore src_valid during rst and frame_start.
@@ -106,9 +103,12 @@ module ref_mb_source_stream #(
     output wire [CA-1:0]          rc_addr,
     input  wire [7:0]             rc_data,
 
-    // Reference reads use beat-aligned word addresses. Return 16 bytes with valid one clock later.
+    // Wait for ref_ready to launch. Each clipped request returns 16 bytes one clock later.
     output wire                   ref_rd_valid,
-    output wire [REF_AW-1:0]      ref_rd_addr,
+    output wire [1:0]             ref_rd_plane,
+    output wire [MB_Y_W+3:0]      ref_rd_row,
+    output wire [MB_X_W-1:0]      ref_rd_col,
+    output wire                   ref_rd_last,
     input  wire                   ref_rd_data_valid,
     input  wire [127:0]           ref_rd_beat,
 
@@ -171,7 +171,7 @@ module ref_mb_source_stream #(
     wire grant_enable_c = !frame_is_p_q || decision_ready_q[cur_par];
 
     // The source may fill ahead while the current P-picture grant waits for its prediction.
-    mb_source_stream #(.W_MBS(W_MBS), .H_MBS(H_MBS)) u_current_source (
+    mb_source_stream #(.W_MBS(W_MBS), .H_MBS(H_MBS), .CROP_BOTTOM(CROP_BOTTOM)) u_current_source (
         .clk(clk), .rst(rst), .frame_start(frame_start),
         .src_req(src_req), .src_mb_x(src_mb_x), .src_mb_y(src_mb_y),
         .src_mb_idx(src_mb_idx),
@@ -216,7 +216,7 @@ module ref_mb_source_stream #(
     assign mv_query_mb_x = cur_mb_x_q;
     assign mv_query_has_top = !src_flags.slice_start;
     // A leased predictor slot delays only the final pass.
-    wire search_start = frame_is_p_q && reference_valid &&
+    wire search_start = frame_is_p_q && reference_valid && ref_ready &&
         current_bundle_ready && !decision_ready_q[cur_par] &&
         !subpel_busy && !subpel_done;
 
@@ -286,7 +286,7 @@ module ref_mb_source_stream #(
         .current_rd_row(subpel_current_rd_row),
         .current_rd_first(subpel_current_rd_first),
         .current_rd_data(search_current_rd_data),
-        .ref_rd_valid(ref_rd_valid), .ref_rd_addr(ref_rd_addr),
+        .ref_rd_valid, .ref_rd_plane, .ref_rd_row, .ref_rd_col, .ref_rd_last,
         .ref_rd_data_valid(ref_rd_data_valid), .ref_rd_beat(ref_rd_beat),
         .left_searched_mv_x(subpel_left_mv_x), .left_searched_mv_y(subpel_left_mv_y),
         .query_mvp_x(mv_query_mvp_x), .query_mvp_y(mv_query_mvp_y),

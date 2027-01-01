@@ -20,7 +20,6 @@ module p16_subpel_search #(
     parameter int W_MBS = 80,
     parameter int H_MBS = 45,
     localparam int FINALISTS = 4,
-    localparam int REF_AW = ($clog2(W_MBS*16*H_MBS*16*3/8) > 1) ? $clog2(W_MBS*16*H_MBS*16*3/8) : 1,
     localparam int MB_X_W = ($clog2(W_MBS) > 1) ? $clog2(W_MBS) : 1,
     localparam int MB_Y_W = ($clog2(H_MBS) > 1) ? $clog2(H_MBS) : 1
 ) (
@@ -44,9 +43,12 @@ module p16_subpel_search #(
     output logic [3:0]             current_rd_row,
     output logic [3:0]             current_rd_first,
     input  wire [31:0]             current_rd_data,
-    // The cache must return a 16-byte beat one clock after every valid word address.
+    // The cache must return a 16-byte beat one clock after every valid request.
     output logic                   ref_rd_valid,
-    output logic [REF_AW-1:0]      ref_rd_addr,
+    output logic [1:0]             ref_rd_plane,
+    output logic [MB_Y_W+3:0]      ref_rd_row,
+    output logic [MB_X_W-1:0]      ref_rd_col,
+    output logic                   ref_rd_last,
     input  wire                    ref_rd_data_valid,
     input  wire [127:0]            ref_rd_beat,
     // Supply the registered search predictor. Return the winner for the next left neighbour.
@@ -135,7 +137,7 @@ module p16_subpel_search #(
     logic [2:0]        chroma_row;
     logic [31:0]       chroma_data;
     logic              luma_en, chroma_en, wr_slot, in_reset;
-    logic              fetch_rd_valid;
+    logic              fetch_rd_valid, fetch_rd_last;
 
     // ---- Search control ----
     // The cost unit uses the query predictor while the controller schedules its capture.
@@ -169,13 +171,14 @@ module p16_subpel_search #(
         .clk, .rst, .clear(fetch_clear), .start(fetch_start),
         .target_mb_x(fetch_mb_x), .target_mb_y(fetch_mb_y),
         .fault(fetch_fault),
-        .pred_rd_valid(fetch_rd_valid), .pred_rd_addr(ref_rd_addr),
-        .pred_rd_data_valid(ref_rd_data_valid), .pred_rd_beat(ref_rd_beat),
+        .ref_rd_valid(fetch_rd_valid), .ref_rd_plane, .ref_rd_row, .ref_rd_col,
+        .ref_rd_last(fetch_rd_last), .ref_rd_data_valid, .ref_rd_beat,
         .win_wr_en, .win_wr_addr, .win_wr_col, .win_wr_data
     );
 
     // Suppress pending requests while the search resets or discards the preceding picture.
     assign ref_rd_valid = fetch_rd_valid && !in_reset && !fetch_clear;
+    assign ref_rd_last = ref_rd_valid && fetch_rd_last;
 
     subpel_window #(.TAG_W(TAG_W)) u_window (
         .clk, .rst, .clear(win_clear),

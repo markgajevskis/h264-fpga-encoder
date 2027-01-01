@@ -21,15 +21,20 @@ _LEVELS = (
 )
 
 
-def sps(width_mbs: int, height_mbs: int) -> bytes:
-    """Select the level by area and dimensions and signal one reference with POC type 2."""
-    w, h = index(width_mbs), index(height_mbs)
+def sps(width_mbs: int, height_mbs: int, crop_bottom: int = 0) -> bytes:
+    """Select the level by area and dimensions and signal one reference with POC type 2.
+
+    A decoder cuts crop_bottom luma lines, an even number, off the bottom before display.
+    """
+    w, h, crop_bottom = index(width_mbs), index(height_mbs), index(crop_bottom)
     levels = (
         level for level, limit in _LEVELS if w * h <= limit and w * w <= 8 * limit and h * h <= 8 * limit
     )
     level = next(levels, None)
     if level is None:
         raise ValueError("picture size exceeds the limits of Level 5.1")
+    if crop_bottom not in range(0, 16, 2):
+        raise ValueError(f"crop_bottom must be even and 0 to 14, not {crop_bottom}")
     bw = BitWriter()
     bw.write_bits(8, 66)  # profile_idc: Baseline
     bw.write_bits(8, 0xC0)  # constraint_set0_flag and constraint_set1_flag: Constrained Baseline
@@ -41,7 +46,12 @@ def sps(width_mbs: int, height_mbs: int) -> bytes:
     bw.write_bits(1, 0)  # gaps_in_frame_num_value_allowed_flag
     bw.ue(w - 1)  # pic_width_in_mbs_minus1
     bw.ue(h - 1)  # pic_height_in_map_units_minus1
-    bw.write_bits(4, 0b1100)  # frame_mbs_only and direct_8x8_inference, no cropping, no VUI
+    bw.write_bits(2, 0b11)  # frame_mbs_only_flag and direct_8x8_inference_flag
+    bw.write_bits(1, crop_bottom != 0)  # frame_cropping_flag
+    if crop_bottom:
+        for offset in (0, 0, 0, crop_bottom // 2):  # left, right, top, bottom in steps of two samples
+            bw.ue(offset)
+    bw.write_bits(1, 0)  # vui_parameters_present_flag
     return nal(7, 3, bw.finish())
 
 

@@ -4,8 +4,9 @@
 
 """Writes the test vectors of tb_h264_enc_720p.sv with the reference model.
 
-    make_vectors.py small      four 128x80 vectors
+    make_vectors.py small      four 128x80 vectors and one 128x72 vector
     make_vectors.py 720p       cqp_1280x720, two pictures (about half a minute)
+    make_vectors.py 1080p      cqp_1920x1080, two pictures
 
     cqp_128x80      constant QP 30, IDR pictures 0 and 3
     rc_128x80       rate control, IDR pictures 0 and 3; two source pictures are
@@ -15,7 +16,9 @@
     chroma_128x80   chroma QP offsets with saturated colours: on IDR pictures at QP 16,
                     at the start of a refresh cycle, at QP 10 where the encoder
                     limits the offset, and with a QP that changes between rows
+    crop_128x72     rate control, three slices, one refresh cycle and sparse inter luma removal
     cqp_1280x720    constant QP 30, an IDR picture and a P picture
+    cqp_1920x1080   the same with eight lines cropped and a slice in every macroblock row
 
 Needs Python 3.10 or later and NumPy. The pictures are synthetic and made with
 integer arithmetic only, so the files are the same on every machine. The file
@@ -176,17 +179,22 @@ def small(out: Path) -> None:
     frames = [saturated(128, 80, i) for i in range(10)]
     write_vector(out / "chroma_128x80", [*frames, colour_edge(128, 80)], chroma)
 
-
-def full(out: Path) -> None:
-    generate(out / "cqp_1280x720", 1280, 720, picture_requests(2))
+    crop = picture_requests(5, 32, 4, rate_settings(240_000, idr_period=4),
+                            slice_rows=2, refresh_rows=2, drop=True)
+    generate(out / "crop_128x72", 128, 72, crop)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("which", choices=("small", "720p"))
+    parser.add_argument("which", choices=("small", "720p", "1080p"))
     parser.add_argument("--out", type=Path, default=HERE / "vectors")
     args = parser.parse_args()
-    (small if args.which == "small" else full)(args.out)
+    if args.which == "small":
+        small(args.out)
+    else:
+        width, height, slice_rows = (1280, 720, 0) if args.which == "720p" else (1920, 1080, 1)
+        requests = picture_requests(2, slice_rows=slice_rows)
+        generate(args.out / f"cqp_{width}x{height}", width, height, requests)
     return 0
 
 
